@@ -1,0 +1,113 @@
+{
+  "entities": {
+    "SaveSlot": {
+      "title": "SaveSlot",
+      "description": "Partida guardada de RPG con amigos (héroes, equipo, inventario, hechizos, misiones y estado del mundo).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID del usuario autenticado propietario del guardado.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slotId": {
+          "type": "string",
+          "description": "Identificador de la ranura de guardado.",
+          "enum": ["autosave", "slot_1", "slot_2", "slot_3"],
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Título descriptivo del guardado.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mode": {
+          "type": "string",
+          "description": "Modo de juego en el que se guardó la partida.",
+          "enum": ["solo", "local", "online"],
+          "maxLength": 16
+        },
+        "heroName": {
+          "type": "string",
+          "description": "Nombre del héroe principal.",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "classId": {
+          "type": "string",
+          "description": "Clase del héroe principal.",
+          "enum": ["knight", "vanguard", "mage", "healer"],
+          "maxLength": 16
+        },
+        "level": {
+          "type": "integer",
+          "description": "Nivel actual del héroe principal."
+        },
+        "zoneName": {
+          "type": "string",
+          "description": "Zona o ciudad segura actual.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "gold": {
+          "type": "integer",
+          "description": "Oro del héroe principal."
+        },
+        "etherCoins": {
+          "type": "integer",
+          "description": "Áureos de Éter del héroe principal."
+        },
+        "playTimeSec": {
+          "type": "number",
+          "description": "Tiempo de juego acumulado en segundos."
+        },
+        "players": {
+          "type": "array",
+          "description": "Lista de personajes locales guardados (estadísticas, equipo, inventario, habilidades y misiones)."
+        },
+        "worldState": {
+          "type": "object",
+          "description": "Estado persistente del mundo (cofres abiertos, cajas rotas, progreso de jefes y mazmorras)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal del servidor al crear el guardado."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal del servidor al actualizar el guardado."
+        }
+      },
+      "required": [
+        "ownerId",
+        "slotId",
+        "title",
+        "mode",
+        "heroName",
+        "classId",
+        "level",
+        "zoneName",
+        "gold",
+        "etherCoins",
+        "playTimeSec",
+        "players",
+        "worldState",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/saves/{saveId}": {
+      "schema": {
+        "$ref": "#/entities/SaveSlot"
+      },
+      "description": "Ranuras de guardado privadas del jugador (autosave, slot_1, slot_2, slot_3)."
+    }
+  }
+}

@@ -1,0 +1,45 @@
+appId: com.valenfall.rpgconamigos
+productName: RPG con mis amigos
+copyright: Copyright © 2026 RPG con mis amigos
+directories:
+  output: release
+  buildResources: electron-resources
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - package.json
+  - "!**/*.map"
+asar: true
+asarUnpack:
+  - dist/**/*
+  - dist-server/**/*
+  - electron-resources/**/*
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: electron-resources/icon.png
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: RPG con mis amigos
+portable:
+  artifactName: ${productName}-Portable-${version}.exe
+linux:
+  target:
+    - AppImage
+    - tar.gz
+  category: Game
+  icon: electron-resources/icon.png
+mac:
+  target:
+    - dmg
+  category: public.app-category.role-playing-games
+  icon: electron-resources/icon.png

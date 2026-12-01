@@ -1,0 +1,6 @@
+{
+  "name": "RPG con mis amigos",
+  "description": "RPG 3D en primera persona con personajes estilo Roblox, tiendas enterables, conjuros por voz, mazmorras dinámicas y multijugador local y online.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

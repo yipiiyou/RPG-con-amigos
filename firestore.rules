@@ -1,0 +1,151 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default-deny all unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlotId(slotId) {
+      return slotId is string &&
+        slotId.size() <= 16 &&
+        slotId in ['autosave', 'slot_1', 'slot_2', 'slot_3'];
+    }
+
+    function isValidSaveSlot(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'slotId',
+        'title',
+        'mode',
+        'heroName',
+        'classId',
+        'level',
+        'zoneName',
+        'gold',
+        'etherCoins',
+        'playTimeSec',
+        'players',
+        'worldState',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId',
+        'slotId',
+        'title',
+        'mode',
+        'heroName',
+        'classId',
+        'level',
+        'zoneName',
+        'gold',
+        'etherCoins',
+        'playTimeSec',
+        'players',
+        'worldState',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.ownerId is string &&
+      data.ownerId.size() <= 128 &&
+      data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == request.auth.uid &&
+      isValidSlotId(data.slotId) &&
+      data.title is string &&
+      data.title.size() >= 1 &&
+      data.title.size() <= 64 &&
+      data.mode is string &&
+      data.mode.size() <= 16 &&
+      data.mode in ['solo', 'local', 'online'] &&
+      data.heroName is string &&
+      data.heroName.size() >= 1 &&
+      data.heroName.size() <= 24 &&
+      data.classId is string &&
+      data.classId.size() <= 16 &&
+      data.classId in ['knight', 'vanguard', 'mage', 'healer'] &&
+      data.level is int &&
+      data.level >= 1 &&
+      data.level <= 1000000 &&
+      data.zoneName is string &&
+      data.zoneName.size() >= 1 &&
+      data.zoneName.size() <= 80 &&
+      data.gold is int &&
+      data.gold >= 0 &&
+      data.gold <= 2000000000 &&
+      data.etherCoins is int &&
+      data.etherCoins >= 0 &&
+      data.etherCoins <= 100000000 &&
+      data.playTimeSec is number &&
+      data.playTimeSec >= 0 &&
+      data.playTimeSec <= 100000000 &&
+      data.players is list &&
+      data.players.size() >= 1 &&
+      data.players.size() <= 4 &&
+      data.players[0] is map &&
+      data.worldState is map &&
+      data.worldState.keys().size() <= 16 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/saves/{saveId} {
+      allow get: if isSignedIn() && isOwner(userId) && isValidId(userId) && isValidId(saveId) && isValidSlotId(saveId);
+      allow list: if isSignedIn() && isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn() &&
+        isOwner(userId) &&
+        isValidId(userId) &&
+        isValidId(saveId) &&
+        isValidSlotId(saveId) &&
+        isValidSaveSlot(incoming()) &&
+        incoming().slotId == saveId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isOwner(userId) &&
+        isValidId(userId) &&
+        isValidId(saveId) &&
+        isValidSlotId(saveId) &&
+        isValidSaveSlot(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().slotId == existing().slotId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'mode',
+          'heroName',
+          'classId',
+          'level',
+          'zoneName',
+          'gold',
+          'etherCoins',
+          'playTimeSec',
+          'players',
+          'worldState',
+          'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isOwner(userId) && isValidId(userId) && isValidId(saveId) && isValidSlotId(saveId);
+    }
+  }
+}
