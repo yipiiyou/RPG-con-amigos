@@ -25,7 +25,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install Node dependencies
         run: |
@@ -46,8 +45,8 @@ jobs:
 
       - name: Install Android SDK Platform 36 & Build-Tools 36.1.0
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.1.0"
+          (yes || true) | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.1.0"
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -102,8 +101,12 @@ jobs:
             exit 1
           fi
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          "$SDK_DIR/build-tools/36.1.0/apksigner" verify --verbose --print-certs "$APK_PATH"
-          "$SDK_DIR/build-tools/36.1.0/aapt2" dump badging "$APK_PATH" | grep -E "package:|application-label:|uses-permission:"
+          BT_DIR="$SDK_DIR/build-tools/36.1.0"
+          if [ ! -x "$BT_DIR/apksigner" ]; then
+            BT_DIR="$(ls -d "$SDK_DIR"/build-tools/* | sort -V | tail -n 1)"
+          fi
+          "$BT_DIR/apksigner" verify --verbose --print-certs "$APK_PATH"
+          "$BT_DIR/aapt2" dump badging "$APK_PATH" | grep -E "package:|application-label:|uses-permission:"
           mkdir -p release
           cp "$APK_PATH" release/RPG-con-mis-amigos-Android.apk
           ls -lh release/RPG-con-mis-amigos-Android.apk

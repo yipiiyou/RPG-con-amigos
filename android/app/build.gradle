@@ -18,11 +18,11 @@ android {
     }
     signingConfigs {
         release {
-            def envStoreFile = System.getenv('ANDROID_STORE_FILE')
+            def envStoreFile = (System.getenv('ANDROID_STORE_FILE') ?: '').trim()
             storeFile file(envStoreFile ? envStoreFile : 'rpg-release.keystore')
-            storePassword System.getenv('ANDROID_STORE_PASSWORD') ?: 'rpgconamigos'
-            keyAlias System.getenv('ANDROID_KEY_ALIAS') ?: 'rpgconamigos'
-            keyPassword System.getenv('ANDROID_KEY_PASSWORD') ?: 'rpgconamigos'
+            storePassword((System.getenv('ANDROID_STORE_PASSWORD') ?: '').trim() ?: 'rpgconamigos')
+            keyAlias((System.getenv('ANDROID_KEY_ALIAS') ?: '').trim() ?: 'rpgconamigos')
+            keyPassword((System.getenv('ANDROID_KEY_PASSWORD') ?: '').trim() ?: 'rpgconamigos')
             enableV1Signing = true
             enableV2Signing = true
         }
