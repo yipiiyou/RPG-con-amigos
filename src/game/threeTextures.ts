@@ -3,10 +3,29 @@ import { spriteAtlas } from './sprites.ts';
 import type { EnemyType } from '../shared/types.ts';
 
 const textureCache = new Map<string, THREE.CanvasTexture>();
+const textureVersions = new Map<string, number>();
+const activeRegenerators = new Map<string, () => void>();
+const badgeCache = new Map<string, { texture: THREE.CanvasTexture; aspect: number }>();
 let maxAnisotropy = 4;
+let proceduralMaxSize = 1024;
+let proceduralVersion = 1;
 
 export function setTextureMaxAnisotropy(aniso: number) {
   maxAnisotropy = Math.max(1, Math.min(16, aniso));
+}
+
+export function getProceduralTextureMaxSize(): number {
+  return proceduralMaxSize;
+}
+
+export function setProceduralTextureMaxSize(maxSize: number) {
+  const clamped = maxSize <= 256 ? 256 : 1024;
+  if (clamped === proceduralMaxSize) return;
+  proceduralMaxSize = clamped;
+  proceduralVersion += 1;
+  for (const regen of activeRegenerators.values()) {
+    regen();
+  }
 }
 
 function seededRand(seed: number): () => number {
@@ -41,11 +60,47 @@ function configureModernTexture(
   return tex;
 }
 
+function upsertCachedTexture(
+  key: string,
+  canvas: HTMLCanvasElement,
+  isColor = true,
+  repeat = false,
+  repeatX = 1,
+  repeatY = 1
+): THREE.CanvasTexture {
+  const existing = textureCache.get(key);
+  if (existing) {
+    existing.image = canvas;
+    existing.anisotropy = maxAnisotropy;
+    existing.needsUpdate = true;
+    textureVersions.set(key, proceduralVersion);
+    return existing;
+  }
+  const tex = configureModernTexture(canvas, isColor, repeat, repeatX, repeatY);
+  textureCache.set(key, tex);
+  textureVersions.set(key, proceduralVersion);
+  return tex;
+}
+
 function makeCanvas(width = 512, height = width): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const c = document.createElement('canvas');
   c.width = width;
   c.height = height;
   const ctx = c.getContext('2d')!;
+  return [c, ctx];
+}
+
+function makeScaledCanvas(
+  logicalW: number,
+  logicalH: number,
+  desiredPxW: number,
+  desiredPxH = desiredPxW
+): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  const maxW = desiredPxW > desiredPxH && proceduralMaxSize <= 256 ? 512 : proceduralMaxSize;
+  const pw = Math.max(64, Math.min(desiredPxW, maxW));
+  const ph = Math.max(64, Math.min(desiredPxH, proceduralMaxSize));
+  const [c, ctx] = makeCanvas(pw, ph);
+  ctx.scale(pw / logicalW, ph / logicalH);
   return [c, ctx];
 }
 
@@ -116,18 +171,23 @@ export function getTerrainPbrTextures(kind: ModernTerrainKind): PbrTextureSet {
   const cachedMap = textureCache.get(mapKey);
   const cachedBump = textureCache.get(bumpKey);
   const cachedRough = textureCache.get(roughKey);
-  if (cachedMap && cachedBump && cachedRough) {
+  if (
+    cachedMap &&
+    cachedBump &&
+    cachedRough &&
+    textureVersions.get(mapKey) === proceduralVersion
+  ) {
     return { map: cachedMap, bumpMap: cachedBump, roughnessMap: cachedRough };
   }
+  activeRegenerators.set(mapKey, () => {
+    getTerrainPbrTextures(kind);
+  });
 
   const size = 512;
   const texSize = 1024;
-  const [c, ctx] = makeCanvas(texSize);
-  const [bc, bctx] = makeCanvas(texSize);
-  const [rc, rctx] = makeCanvas(texSize);
-  ctx.scale(2, 2);
-  bctx.scale(2, 2);
-  rctx.scale(2, 2);
+  const [c, ctx] = makeScaledCanvas(size, size, texSize);
+  const [bc, bctx] = makeScaledCanvas(size, size, texSize);
+  const [rc, rctx] = makeScaledCanvas(size, size, texSize);
   const rand = seededRand(
     kind.split('').reduce((acc, ch, i) => acc + ch.charCodeAt(0) * (i + 17), 313)
   );
@@ -679,12 +739,9 @@ export function getTerrainPbrTextures(kind: ModernTerrainKind): PbrTextureSet {
     }
   }
 
-  const map = configureModernTexture(c, true, isSeamlessFlow);
-  const bumpMap = configureModernTexture(bc, false, isSeamlessFlow);
-  const roughnessMap = configureModernTexture(rc, false, isSeamlessFlow);
-  textureCache.set(mapKey, map);
-  textureCache.set(bumpKey, bumpMap);
-  textureCache.set(roughKey, roughnessMap);
+  const map = upsertCachedTexture(mapKey, c, true, isSeamlessFlow);
+  const bumpMap = upsertCachedTexture(bumpKey, bc, false, isSeamlessFlow);
+  const roughnessMap = upsertCachedTexture(roughKey, rc, false, isSeamlessFlow);
   return { map, bumpMap, roughnessMap };
 }
 
@@ -713,18 +770,23 @@ export function getBuildingWallPbr(wallColor: string): PbrTextureSet {
   const cachedMap = textureCache.get(mapKey);
   const cachedBump = textureCache.get(bumpKey);
   const cachedRough = textureCache.get(roughKey);
-  if (cachedMap && cachedBump && cachedRough) {
+  if (
+    cachedMap &&
+    cachedBump &&
+    cachedRough &&
+    textureVersions.get(mapKey) === proceduralVersion
+  ) {
     return { map: cachedMap, bumpMap: cachedBump, roughnessMap: cachedRough };
   }
+  activeRegenerators.set(mapKey, () => {
+    getBuildingWallPbr(wallColor);
+  });
 
   const size = 512;
   const texSize = 1024;
-  const [c, ctx] = makeCanvas(texSize);
-  const [bc, bctx] = makeCanvas(texSize);
-  const [rc, rctx] = makeCanvas(texSize);
-  ctx.scale(2, 2);
-  bctx.scale(2, 2);
-  rctx.scale(2, 2);
+  const [c, ctx] = makeScaledCanvas(size, size, texSize);
+  const [bc, bctx] = makeScaledCanvas(size, size, texSize);
+  const [rc, rctx] = makeScaledCanvas(size, size, texSize);
   const rand = seededRand(wallColor.length * 41 + wallColor.charCodeAt(1));
 
   // Warm stylized Torchlight plaster/stucco facade
@@ -811,12 +873,9 @@ export function getBuildingWallPbr(wallColor: string): PbrTextureSet {
     ctx.fillRect(bx, by, 10, 10);
   }
 
-  const map = configureModernTexture(c, true);
-  const bumpMap = configureModernTexture(bc, false);
-  const roughnessMap = configureModernTexture(rc, false);
-  textureCache.set(mapKey, map);
-  textureCache.set(bumpKey, bumpMap);
-  textureCache.set(roughKey, roughnessMap);
+  const map = upsertCachedTexture(mapKey, c, true);
+  const bumpMap = upsertCachedTexture(bumpKey, bc, false);
+  const roughnessMap = upsertCachedTexture(roughKey, rc, false);
   return { map, bumpMap, roughnessMap };
 }
 
@@ -831,18 +890,23 @@ export function getRoofShinglePbr(roofColor: string, roofTrim: string): PbrTextu
   const cachedMap = textureCache.get(mapKey);
   const cachedBump = textureCache.get(bumpKey);
   const cachedRough = textureCache.get(roughKey);
-  if (cachedMap && cachedBump && cachedRough) {
+  if (
+    cachedMap &&
+    cachedBump &&
+    cachedRough &&
+    textureVersions.get(mapKey) === proceduralVersion
+  ) {
     return { map: cachedMap, bumpMap: cachedBump, roughnessMap: cachedRough };
   }
+  activeRegenerators.set(mapKey, () => {
+    getRoofShinglePbr(roofColor, roofTrim);
+  });
 
   const size = 512;
   const texSize = 1024;
-  const [c, ctx] = makeCanvas(texSize);
-  const [bc, bctx] = makeCanvas(texSize);
-  const [rc, rctx] = makeCanvas(texSize);
-  ctx.scale(2, 2);
-  bctx.scale(2, 2);
-  rctx.scale(2, 2);
+  const [c, ctx] = makeScaledCanvas(size, size, texSize);
+  const [bc, bctx] = makeScaledCanvas(size, size, texSize);
+  const [rc, rctx] = makeScaledCanvas(size, size, texSize);
   const rand = seededRand(roofColor.charCodeAt(1) + 77);
 
   ctx.fillStyle = roofColor;
@@ -881,12 +945,9 @@ export function getRoofShinglePbr(roofColor: string, roofTrim: string): PbrTextu
     }
   }
 
-  const map = configureModernTexture(c, true);
-  const bumpMap = configureModernTexture(bc, false);
-  const roughnessMap = configureModernTexture(rc, false);
-  textureCache.set(mapKey, map);
-  textureCache.set(bumpKey, bumpMap);
-  textureCache.set(roughKey, roughnessMap);
+  const map = upsertCachedTexture(mapKey, c, true);
+  const bumpMap = upsertCachedTexture(bumpKey, bc, false);
+  const roughnessMap = upsertCachedTexture(roughKey, rc, false);
   return { map, bumpMap, roughnessMap };
 }
 
@@ -897,11 +958,13 @@ export function getRoofShingleTexture(roofColor: string, roofTrim: string): THRE
 export function getPixelWindowTexture(): THREE.CanvasTexture {
   const cacheKey = 'tl2:window';
   const cached = textureCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached && textureVersions.get(cacheKey) === proceduralVersion) return cached;
+  activeRegenerators.set(cacheKey, () => {
+    getPixelWindowTexture();
+  });
 
   const size = 256;
-  const [c, ctx] = makeCanvas(512);
-  ctx.scale(2, 2);
+  const [c, ctx] = makeScaledCanvas(size, size, 512);
   ctx.fillStyle = '#291c14';
   ctx.fillRect(0, 0, size, size);
 
@@ -930,8 +993,181 @@ export function getPixelWindowTexture(): THREE.CanvasTexture {
   ctx.fillRect(size * 0.25 - 2, 14, 4, size - 28);
   ctx.fillRect(size * 0.75 - 2, 14, 4, size - 28);
 
-  const tex = configureModernTexture(c, true);
+  return upsertCachedTexture(cacheKey, c, true);
+}
+
+export function getGuildEmblemTexture(bannerBg = '#1e3a8a'): THREE.CanvasTexture {
+  const cacheKey = `tl2:guild_emblem:${bannerBg}`;
+  const cached = textureCache.get(cacheKey);
+  if (cached && textureVersions.get(cacheKey) === proceduralVersion) return cached;
+  activeRegenerators.set(cacheKey, () => {
+    getGuildEmblemTexture(bannerBg);
+  });
+
+  const w = 256;
+  const h = 384;
+  const [c, ctx] = makeScaledCanvas(w, h, 256);
+
+  // Rich cloth banner background with darker border & golden fringe trim
+  ctx.fillStyle = bannerBg;
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(10, 10, w - 20, h - 20);
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(20, 20, w - 40, h - 40);
+
+  // Crossed longswords behind shield
+  const drawSword = (angle: number) => {
+    ctx.save();
+    ctx.translate(w / 2, h * 0.44);
+    ctx.rotate(angle);
+    // Blade
+    const grad = ctx.createLinearGradient(-8, -98, 8, 98);
+    grad.addColorStop(0, '#f8fafc');
+    grad.addColorStop(0.5, '#cbd5e1');
+    grad.addColorStop(1, '#64748b');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(0, -112);
+    ctx.lineTo(10, -82);
+    ctx.lineTo(8, 52);
+    ctx.lineTo(-8, 52);
+    ctx.lineTo(-10, -82);
+    ctx.closePath();
+    ctx.fill();
+    // Crossguard & pommel
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(-26, 48, 52, 10);
+    ctx.fillStyle = '#7c2d12';
+    ctx.fillRect(-5, 58, 10, 28);
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(0, 90, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  };
+  drawSword(-0.56);
+  drawSword(0.56);
+
+  // Central Heraldic Guild Shield
+  ctx.save();
+  ctx.translate(w / 2, h * 0.45);
+  ctx.beginPath();
+  ctx.moveTo(0, -56);
+  ctx.lineTo(50, -44);
+  ctx.lineTo(46, 12);
+  ctx.lineTo(0, 62);
+  ctx.lineTo(-46, 12);
+  ctx.lineTo(-50, -44);
+  ctx.closePath();
+  ctx.fillStyle = '#065f46';
+  ctx.fill();
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = '#fbbf24';
+  ctx.stroke();
+
+  // Golden Crest Star inside shield
+  ctx.fillStyle = '#fde68a';
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const r = i % 2 === 0 ? 24 : 10;
+    const a = (i * Math.PI) / 4 - Math.PI / 2;
+    const px = Math.cos(a) * r;
+    const py = Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // Bottom scroll label: GREMIO
+  ctx.fillStyle = 'rgba(10, 14, 20, 0.88)';
+  ctx.fillRect(28, h - 84, w - 56, 44);
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(28, h - 84, w - 56, 44);
+  ctx.font = '700 28px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#fde68a';
+  ctx.fillText('GREMIO', w / 2, h - 62);
+
+  return upsertCachedTexture(cacheKey, c, true);
+}
+
+export function createGuildFloatingIconTexture(): THREE.CanvasTexture {
+  const cacheKey = 'tl2:guild_floating_icon';
+  const cached = textureCache.get(cacheKey);
+  if (cached && textureVersions.get(cacheKey) === proceduralVersion) return cached;
+  activeRegenerators.set(cacheKey, () => {
+    createGuildFloatingIconTexture();
+  });
+
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  // Medallion glow ring
+  ctx.fillStyle = 'rgba(6, 78, 59, 0.94)';
+  ctx.beginPath();
+  ctx.arc(64, 52, 40, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = '#fbbf24';
+  ctx.stroke();
+
+  // Crossed mini swords
+  for (const ang of [-0.62, 0.62]) {
+    ctx.save();
+    ctx.translate(64, 52);
+    ctx.rotate(ang);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(-3, -34, 6, 44);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(-10, 4, 20, 4);
+    ctx.restore();
+  }
+
+  // Mini shield crest
+  ctx.beginPath();
+  ctx.moveTo(64, 30);
+  ctx.lineTo(82, 35);
+  ctx.lineTo(80, 56);
+  ctx.lineTo(64, 72);
+  ctx.lineTo(48, 56);
+  ctx.lineTo(46, 35);
+  ctx.closePath();
+  ctx.fillStyle = '#10b981';
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#fde68a';
+  ctx.stroke();
+
+  // Crisp pill caption
+  ctx.fillStyle = 'rgba(10, 14, 20, 0.92)';
+  ctx.fillRect(14, 94, 100, 26);
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(14, 94, 100, 26);
+  ctx.font = '700 15px "Chakra Petch", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#fde68a';
+  ctx.fillText('GREMIO', 64, 107);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
   textureCache.set(cacheKey, tex);
+  textureVersions.set(cacheKey, proceduralVersion);
   return tex;
 }
 
@@ -940,13 +1176,20 @@ export function getBarkPbrTextures(): { map: THREE.CanvasTexture; bumpMap: THREE
   const bumpKey = 'tl2:bark:bump';
   const cachedMap = textureCache.get(mapKey);
   const cachedBump = textureCache.get(bumpKey);
-  if (cachedMap && cachedBump) return { map: cachedMap, bumpMap: cachedBump };
+  if (
+    cachedMap &&
+    cachedBump &&
+    textureVersions.get(mapKey) === proceduralVersion
+  ) {
+    return { map: cachedMap, bumpMap: cachedBump };
+  }
+  activeRegenerators.set(mapKey, () => {
+    getBarkPbrTextures();
+  });
 
   const size = 256;
-  const [c, ctx] = makeCanvas(1024);
-  const [bc, bctx] = makeCanvas(1024);
-  ctx.scale(4, 4);
-  bctx.scale(4, 4);
+  const [c, ctx] = makeScaledCanvas(size, size, 1024);
+  const [bc, bctx] = makeScaledCanvas(size, size, 1024);
   const rand = seededRand(512);
 
   // Warm Torchlight II cinnamon-umber gnarled painted bark
@@ -995,10 +1238,8 @@ export function getBarkPbrTextures(): { map: THREE.CanvasTexture; bumpMap: THREE
   }
   paintNoiseSpeckles(ctx, size, rand, 78, ['rgba(78,136,52,0.48)'], 4, 13);
 
-  const map = configureModernTexture(c, true);
-  const bumpMap = configureModernTexture(bc, false);
-  textureCache.set(mapKey, map);
-  textureCache.set(bumpKey, bumpMap);
+  const map = upsertCachedTexture(mapKey, c, true);
+  const bumpMap = upsertCachedTexture(bumpKey, bc, false);
   return { map, bumpMap };
 }
 
@@ -1013,11 +1254,13 @@ export function getPixelLeavesTexture(
 ): THREE.CanvasTexture {
   const cacheKey = `tl2:leaves:v2:${tintDark}:${tintMid}:${tintLight}`;
   const cached = textureCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached && textureVersions.get(cacheKey) === proceduralVersion) return cached;
+  activeRegenerators.set(cacheKey, () => {
+    getPixelLeavesTexture(tintDark, tintMid, tintLight);
+  });
 
   const size = 256;
-  const [c, ctx] = makeCanvas(512);
-  ctx.scale(2, 2);
+  const [c, ctx] = makeScaledCanvas(size, size, 512);
   const rand = seededRand(tintMid.charCodeAt(2) * 33 + 19);
   ctx.fillStyle = tintDark;
   ctx.fillRect(0, 0, size, size);
@@ -1057,9 +1300,7 @@ export function getPixelLeavesTexture(
     ctx.stroke();
   }
 
-  const tex = configureModernTexture(c, true);
-  textureCache.set(cacheKey, tex);
-  return tex;
+  return upsertCachedTexture(cacheKey, c, true);
 }
 
 /**
@@ -1068,12 +1309,14 @@ export function getPixelLeavesTexture(
 export function createSkyDomeTexture(): THREE.CanvasTexture {
   const cacheKey = 'tl2:skydome';
   const cached = textureCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached && textureVersions.get(cacheKey) === proceduralVersion) return cached;
+  activeRegenerators.set(cacheKey, () => {
+    createSkyDomeTexture();
+  });
 
   const w = 1024;
   const h = 512;
-  const [c, ctx] = makeCanvas(2048, 1024);
-  ctx.scale(2, 2);
+  const [c, ctx] = makeScaledCanvas(w, h, 2048, 1024);
   const rand = seededRand(9042);
 
   // Rich cobalt-teal zenith warming into golden-amber twilight haze at horizon
@@ -1164,10 +1407,12 @@ export function createSkyDomeTexture(): THREE.CanvasTexture {
   ctx.closePath();
   ctx.fill();
 
-  const tex = configureModernTexture(c, true);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  textureCache.set(cacheKey, tex);
+  const hadExisting = textureCache.has(cacheKey);
+  const tex = upsertCachedTexture(cacheKey, c, true);
+  if (!hadExisting) {
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+  }
   return tex;
 }
 
@@ -1277,6 +1522,15 @@ export function createTextBadgeTexture(
   borderColor?: string,
   fontPx = 20
 ): { texture: THREE.CanvasTexture; aspect: number } {
+  const shouldCache = text.length <= 44 && !/^[+\-]?\d/.test(text);
+  const cacheKey = shouldCache
+    ? `${text}|${textColor}|${bgColor}|${borderColor ?? ''}|${fontPx}`
+    : '';
+  if (cacheKey) {
+    const hit = badgeCache.get(cacheKey);
+    if (hit) return hit;
+  }
+
   const c = document.createElement('canvas');
   const tmpCtx = c.getContext('2d')!;
   const font = `700 ${fontPx}px "Chakra Petch", "Plus Jakarta Sans", sans-serif`;
@@ -1308,25 +1562,43 @@ export function createTextBadgeTexture(
   tex.magFilter = THREE.LinearFilter;
   tex.minFilter = THREE.LinearFilter;
   tex.needsUpdate = true;
-  return { texture: tex, aspect: c.width / c.height };
+  const result = { texture: tex, aspect: c.width / c.height };
+  if (cacheKey) {
+    tex.userData.isCachedBadge = true;
+    if (badgeCache.size >= 180) {
+      const oldestKey = badgeCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        badgeCache.delete(oldestKey);
+      }
+    }
+    badgeCache.set(cacheKey, result);
+  }
+  return result;
 }
 
-export function createNameHpBarTexture(
+function drawNameHpBarToCanvas(
+  c: HTMLCanvasElement,
   label: string,
   nameColor: string,
   hpRatio: number,
   barColor: string,
   statusLabel?: string
-): { texture: THREE.CanvasTexture; aspect: number } {
-  const c = document.createElement('canvas');
-  const tmpCtx = c.getContext('2d')!;
-  tmpCtx.font = '700 18px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
-  const textW = Math.ceil(tmpCtx.measureText(label).width);
-  c.width = Math.max(128, textW + 24);
-  c.height = statusLabel ? 52 : 36;
-
+): boolean {
   const ctx = c.getContext('2d')!;
-  const centerX = c.width / 2;
+  ctx.font = '700 18px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
+  const textW = Math.ceil(ctx.measureText(label).width);
+  const targetW = Math.max(128, textW + 24);
+  const targetH = statusLabel ? 52 : 36;
+  let resized = false;
+  if (c.width !== targetW || c.height !== targetH) {
+    c.width = targetW;
+    c.height = targetH;
+    resized = true;
+  } else {
+    ctx.clearRect(0, 0, targetW, targetH);
+  }
+
+  const centerX = targetW / 2;
   let yCursor = 14;
 
   if (statusLabel) {
@@ -1346,7 +1618,7 @@ export function createNameHpBarTexture(
   ctx.fillStyle = nameColor;
   ctx.fillText(label, centerX, yCursor);
 
-  const barW = Math.min(c.width - 14, 108);
+  const barW = Math.min(targetW - 14, 108);
   const barH = 7;
   const barX = Math.round(centerX - barW / 2);
   const barY = yCursor + 6;
@@ -1356,6 +1628,18 @@ export function createNameHpBarTexture(
   ctx.fillRect(barX, barY, barW, barH);
   ctx.fillStyle = barColor;
   ctx.fillRect(barX, barY, Math.round(Math.max(0, Math.min(1, hpRatio)) * barW), barH);
+  return resized;
+}
+
+export function createNameHpBarTexture(
+  label: string,
+  nameColor: string,
+  hpRatio: number,
+  barColor: string,
+  statusLabel?: string
+): { texture: THREE.CanvasTexture; aspect: number } {
+  const c = document.createElement('canvas');
+  drawNameHpBarToCanvas(c, label, nameColor, hpRatio, barColor, statusLabel);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -1363,6 +1647,39 @@ export function createNameHpBarTexture(
   tex.minFilter = THREE.LinearFilter;
   tex.needsUpdate = true;
   return { texture: tex, aspect: c.width / c.height };
+}
+
+export function updateOrCreateNameHpBarTexture(
+  existingTex: THREE.Texture | null | undefined,
+  label: string,
+  nameColor: string,
+  hpRatio: number,
+  barColor: string,
+  statusLabel?: string
+): { texture: THREE.CanvasTexture; aspect: number; replaced: boolean } {
+  if (
+    existingTex instanceof THREE.CanvasTexture &&
+    existingTex.image instanceof HTMLCanvasElement &&
+    !existingTex.userData?.isCachedBadge
+  ) {
+    const canvas = existingTex.image;
+    const prevW = canvas.width;
+    const prevH = canvas.height;
+    drawNameHpBarToCanvas(canvas, label, nameColor, hpRatio, barColor, statusLabel);
+    if (canvas.width === prevW && canvas.height === prevH) {
+      existingTex.needsUpdate = true;
+      return { texture: existingTex, aspect: canvas.width / canvas.height, replaced: false };
+    }
+    const fresh = new THREE.CanvasTexture(canvas);
+    fresh.colorSpace = THREE.SRGBColorSpace;
+    fresh.magFilter = THREE.LinearFilter;
+    fresh.minFilter = THREE.LinearFilter;
+    fresh.needsUpdate = true;
+    existingTex.dispose();
+    return { texture: fresh, aspect: canvas.width / canvas.height, replaced: true };
+  }
+  const created = createNameHpBarTexture(label, nameColor, hpRatio, barColor, statusLabel);
+  return { ...created, replaced: true };
 }
 
 export type OrganicCharacterFaceVariant =
@@ -1381,11 +1698,13 @@ export function getOrganicCharacterFaceTexture(
 ): THREE.CanvasTexture {
   const cacheKey = `tl2:face:v3:${variant}:${skinHex}`;
   const cached = textureCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached && textureVersions.get(cacheKey) === proceduralVersion) return cached;
+  activeRegenerators.set(cacheKey, () => {
+    getOrganicCharacterFaceTexture(variant, skinHex);
+  });
 
   const size = 256;
-  const [c, ctx] = makeCanvas(512);
-  ctx.scale(2, 2);
+  const [c, ctx] = makeScaledCanvas(size, size, 512);
   ctx.clearRect(0, 0, size, size);
 
   const eyeY = 98;
@@ -1535,9 +1854,7 @@ export function getOrganicCharacterFaceTexture(
   }
   ctx.stroke();
 
-  const tex = configureModernTexture(c, true);
-  textureCache.set(cacheKey, tex);
-  return tex;
+  return upsertCachedTexture(cacheKey, c, true);
 }
 
 export type HeroSurfaceKind =
@@ -1563,17 +1880,22 @@ export function getHeroSurfacePbr(kind: HeroSurfaceKind): PbrTextureSet {
   const cachedMap = textureCache.get(mapKey);
   const cachedBump = textureCache.get(bumpKey);
   const cachedRough = textureCache.get(roughKey);
-  if (cachedMap && cachedBump && cachedRough) {
+  if (
+    cachedMap &&
+    cachedBump &&
+    cachedRough &&
+    textureVersions.get(mapKey) === proceduralVersion
+  ) {
     return { map: cachedMap, bumpMap: cachedBump, roughnessMap: cachedRough };
   }
+  activeRegenerators.set(mapKey, () => {
+    getHeroSurfacePbr(kind);
+  });
 
   const size = 256;
-  const [c, ctx] = makeCanvas(1024);
-  const [bc, bctx] = makeCanvas(1024);
-  const [rc, rctx] = makeCanvas(1024);
-  ctx.scale(4, 4);
-  bctx.scale(4, 4);
-  rctx.scale(4, 4);
+  const [c, ctx] = makeScaledCanvas(size, size, 1024);
+  const [bc, bctx] = makeScaledCanvas(size, size, 1024);
+  const [rc, rctx] = makeScaledCanvas(size, size, 1024);
   const rand = seededRand(kind.charCodeAt(0) * 97 + kind.length * 31);
 
   ctx.fillStyle = '#ebebeb';
@@ -1752,12 +2074,9 @@ export function getHeroSurfacePbr(kind: HeroSurfaceKind): PbrTextureSet {
     rctx.fillRect(0, 0, size, size);
   }
 
-  const map = configureModernTexture(c, true);
-  const bumpMap = configureModernTexture(bc, false);
-  const roughnessMap = configureModernTexture(rc, false);
-  textureCache.set(mapKey, map);
-  textureCache.set(bumpKey, bumpMap);
-  textureCache.set(roughKey, roughnessMap);
+  const map = upsertCachedTexture(mapKey, c, true);
+  const bumpMap = upsertCachedTexture(bumpKey, bc, false);
+  const roughnessMap = upsertCachedTexture(roughKey, rc, false);
   return { map, bumpMap, roughnessMap };
 }
 
@@ -1778,7 +2097,12 @@ export function getMonsterSurfacePbr(kind: MonsterSurfaceKind): MonsterPbrTextur
   const cachedMap = textureCache.get(mapKey);
   const cachedBump = textureCache.get(bumpKey);
   const cachedRough = textureCache.get(roughKey);
-  if (cachedMap && cachedBump && cachedRough) {
+  if (
+    cachedMap &&
+    cachedBump &&
+    cachedRough &&
+    textureVersions.get(mapKey) === proceduralVersion
+  ) {
     return {
       map: cachedMap,
       bumpMap: cachedBump,
@@ -1786,14 +2110,14 @@ export function getMonsterSurfacePbr(kind: MonsterSurfaceKind): MonsterPbrTextur
       emissiveMap: textureCache.get(emKey),
     };
   }
+  activeRegenerators.set(mapKey, () => {
+    getMonsterSurfacePbr(kind);
+  });
 
   const size = 256;
-  const [c, ctx] = makeCanvas(1024);
-  const [bc, bctx] = makeCanvas(1024);
-  const [rc, rctx] = makeCanvas(1024);
-  ctx.scale(4, 4);
-  bctx.scale(4, 4);
-  rctx.scale(4, 4);
+  const [c, ctx] = makeScaledCanvas(size, size, 1024);
+  const [bc, bctx] = makeScaledCanvas(size, size, 1024);
+  const [rc, rctx] = makeScaledCanvas(size, size, 1024);
   const rand = seededRand(kind.charCodeAt(0) * 131 + kind.charCodeAt(kind.length - 1) * 43 + kind.length * 19);
 
   bctx.fillStyle = '#808080';
@@ -2017,8 +2341,7 @@ export function getMonsterSurfacePbr(kind: MonsterSurfaceKind): MonsterPbrTextur
     );
     paintNoiseSpeckles(bctx, size, rand, 320, ['#484848', '#b8b8b8'], 4, 16, true);
 
-    const [ec, ectx] = makeCanvas(1024);
-    ectx.scale(4, 4);
+    const [ec, ectx] = makeScaledCanvas(size, size, 1024);
     ectx.fillStyle = '#000000';
     ectx.fillRect(0, 0, size, size);
     emissiveCanvas = ec;
@@ -2075,8 +2398,7 @@ export function getMonsterSurfacePbr(kind: MonsterSurfaceKind): MonsterPbrTextur
       ctx.stroke();
     }
     if (isLich) {
-      const [ec, ectx] = makeCanvas(1024);
-      ectx.scale(4, 4);
+      const [ec, ectx] = makeScaledCanvas(size, size, 1024);
       ectx.fillStyle = '#000000';
       ectx.fillRect(0, 0, size, size);
       ectx.strokeStyle = '#38bdf8';
@@ -2189,17 +2511,13 @@ export function getMonsterSurfacePbr(kind: MonsterSurfaceKind): MonsterPbrTextur
     rctx.fillRect(0, 0, size, size);
   }
 
-  const map = configureModernTexture(c, true);
-  const bumpMap = configureModernTexture(bc, false);
-  const roughnessMap = configureModernTexture(rc, false);
+  const map = upsertCachedTexture(mapKey, c, true);
+  const bumpMap = upsertCachedTexture(bumpKey, bc, false);
+  const roughnessMap = upsertCachedTexture(roughKey, rc, false);
   let emissiveMap: THREE.CanvasTexture | undefined;
   if (emissiveCanvas) {
-    emissiveMap = configureModernTexture(emissiveCanvas, true);
-    textureCache.set(emKey, emissiveMap);
+    emissiveMap = upsertCachedTexture(emKey, emissiveCanvas, true);
   }
-  textureCache.set(mapKey, map);
-  textureCache.set(bumpKey, bumpMap);
-  textureCache.set(roughKey, roughnessMap);
   return { map, bumpMap, roughnessMap, emissiveMap };
 }
 
@@ -2221,7 +2539,12 @@ export function getElementalMonsterPbr(
   const cachedMap = textureCache.get(mapKey);
   const cachedBump = textureCache.get(bumpKey);
   const cachedRough = textureCache.get(roughKey);
-  if (cachedMap && cachedBump && cachedRough) {
+  if (
+    cachedMap &&
+    cachedBump &&
+    cachedRough &&
+    textureVersions.get(mapKey) === proceduralVersion
+  ) {
     return {
       map: cachedMap,
       bumpMap: cachedBump,
@@ -2229,17 +2552,16 @@ export function getElementalMonsterPbr(
       emissiveMap: textureCache.get(emKey),
     };
   }
+  activeRegenerators.set(mapKey, () => {
+    getElementalMonsterPbr(kind, element);
+  });
 
   const base = getMonsterSurfacePbr(kind);
   const size = 256;
-  const [c, ctx] = makeCanvas(1024);
-  const [bc, bctx] = makeCanvas(1024);
-  const [rc, rctx] = makeCanvas(1024);
-  const [ec, ectx] = makeCanvas(1024);
-  ctx.scale(4, 4);
-  bctx.scale(4, 4);
-  rctx.scale(4, 4);
-  ectx.scale(4, 4);
+  const [c, ctx] = makeScaledCanvas(size, size, 1024);
+  const [bc, bctx] = makeScaledCanvas(size, size, 1024);
+  const [rc, rctx] = makeScaledCanvas(size, size, 1024);
+  const [ec, ectx] = makeScaledCanvas(size, size, 1024);
   const rand = seededRand(kind.charCodeAt(0) * 71 + element.charCodeAt(0) * 193);
 
   ctx.drawImage(base.map.image as HTMLCanvasElement, 0, 0, size, size);
@@ -2348,14 +2670,10 @@ export function getElementalMonsterPbr(
     }
   }
 
-  const map = configureModernTexture(c, true);
-  const bumpMap = configureModernTexture(bc, false);
-  const roughnessMap = configureModernTexture(rc, false);
-  const emissiveMap = configureModernTexture(ec, true);
-  textureCache.set(mapKey, map);
-  textureCache.set(bumpKey, bumpMap);
-  textureCache.set(roughKey, roughnessMap);
-  textureCache.set(emKey, emissiveMap);
+  const map = upsertCachedTexture(mapKey, c, true);
+  const bumpMap = upsertCachedTexture(bumpKey, bc, false);
+  const roughnessMap = upsertCachedTexture(roughKey, rc, false);
+  const emissiveMap = upsertCachedTexture(emKey, ec, true);
   return { map, bumpMap, roughnessMap, emissiveMap };
 }
 
@@ -2452,10 +2770,13 @@ function drawArcaneGlyph(
 export function createMagicSigilTexture(element: MagicSigilElement): THREE.CanvasTexture {
   const key = `sigil:${element}`;
   const cached = textureCache.get(key);
-  if (cached) return cached;
+  if (cached && textureVersions.get(key) === proceduralVersion) return cached;
+  activeRegenerators.set(key, () => {
+    createMagicSigilTexture(element);
+  });
 
   const size = 1024;
-  const [c, ctx] = makeCanvas(size);
+  const [c, ctx] = makeScaledCanvas(size, size, 1024);
   const cx = size / 2;
   const cy = size / 2;
 
@@ -2684,9 +3005,7 @@ export function createMagicSigilTexture(element: MagicSigilElement): THREE.Canva
   ctx.arc(cx, cy, 96, 0, Math.PI * 2);
   ctx.stroke();
 
-  const tex = configureModernTexture(c, true);
-  textureCache.set(key, tex);
-  return tex;
+  return upsertCachedTexture(key, c, true);
 }
 
 /**
@@ -2696,10 +3015,13 @@ export function createMagicSigilTexture(element: MagicSigilElement): THREE.Canva
 export function createHandMagicCircleTexture(): THREE.CanvasTexture {
   const key = 'hand:magic_circle:cyan:1024';
   const cached = textureCache.get(key);
-  if (cached) return cached;
+  if (cached && textureVersions.get(key) === proceduralVersion) return cached;
+  activeRegenerators.set(key, () => {
+    createHandMagicCircleTexture();
+  });
 
   const size = 1024;
-  const [c, ctx] = makeCanvas(size);
+  const [c, ctx] = makeScaledCanvas(size, size, 1024);
   const cx = size / 2;
   const cy = size / 2;
 
@@ -2783,22 +3105,20 @@ export function createHandMagicCircleTexture(): THREE.CanvasTexture {
     ctx.fill();
   }
 
-  const tex = configureModernTexture(c, true);
-  textureCache.set(key, tex);
-  return tex;
+  return upsertCachedTexture(key, c, true);
 }
 
 export function getBeamEnergyTexture(): THREE.CanvasTexture {
   const key = 'vfx:beam_energy:512x256';
   const cached = textureCache.get(key);
-  if (cached) return cached;
+  if (cached && textureVersions.get(key) === proceduralVersion) return cached;
+  activeRegenerators.set(key, () => {
+    getBeamEnergyTexture();
+  });
 
   const w = 512;
   const h = 256;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext('2d')!;
+  const [c, ctx] = makeScaledCanvas(w, h, 512, 256);
   ctx.clearRect(0, 0, w, h);
 
   // Horizontal base luminous band (U = circumference around cylinder, V = along beam length)
@@ -2837,6 +3157,13 @@ export function getBeamEnergyTexture(): THREE.CanvasTexture {
     ctx.fill();
   }
 
+  const existing = textureCache.get(key);
+  if (existing) {
+    existing.image = c;
+    existing.needsUpdate = true;
+    textureVersions.set(key, proceduralVersion);
+    return existing;
+  }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
@@ -2844,7 +3171,186 @@ export function getBeamEnergyTexture(): THREE.CanvasTexture {
   tex.repeat.set(2, 3.5);
   tex.needsUpdate = true;
   textureCache.set(key, tex);
+  textureVersions.set(key, proceduralVersion);
   return tex;
+}
+
+export function getRoadSignTexture(lines: string[], accentHex = '#4ade80'): THREE.CanvasTexture {
+  const key = `sign:${lines.join('|')}:${accentHex}`;
+  const cached = textureCache.get(key);
+  if (cached && textureVersions.get(key) === proceduralVersion) return cached;
+  activeRegenerators.set(key, () => {
+    getRoadSignTexture(lines, accentHex);
+  });
+
+  const w = 512;
+  const h = 256;
+  const [c, ctx] = makeScaledCanvas(w, h, 512, 256);
+
+  // Dark weathered cedar signboard with brass nails and carved border
+  ctx.fillStyle = '#2b1b11';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#422a18';
+  ctx.fillRect(8, 8, w - 16, h - 16);
+  ctx.strokeStyle = '#6d4522';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(16, 16, w - 32, h - 32);
+  ctx.strokeStyle = '#1a0f08';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(22, 22, w - 44, h - 44);
+
+  // Brass corner bolts
+  ctx.fillStyle = '#f59e0b';
+  for (const [bx, by] of [
+    [28, 28],
+    [w - 36, 28],
+    [28, h - 36],
+    [w - 36, h - 36],
+  ]) {
+    ctx.beginPath();
+    ctx.arc(bx + 4, by + 4, 6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Accent line
+  ctx.fillStyle = accentHex;
+  ctx.fillRect(40, 114, w - 80, 4);
+
+  // Main direction & destination line
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 36px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
+  ctx.fillStyle = accentHex;
+  ctx.shadowColor = accentHex;
+  ctx.shadowBlur = 10;
+  ctx.fillText(lines[0] || 'Camino Real', w / 2, 70);
+
+  // Subtitle / warning line
+  ctx.shadowBlur = 0;
+  ctx.font = '600 24px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
+  ctx.fillStyle = '#fef3c7';
+  ctx.fillText(lines[1] || 'Ruta del Continente', w / 2, 160);
+
+  // Fine runic footer
+  if (lines[2]) {
+    ctx.font = '500 18px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText(lines[2], w / 2, 210);
+  }
+
+  return upsertCachedTexture(key, c, true);
+}
+
+export function getBorderBarrierTexture(unlocked: boolean): THREE.CanvasTexture {
+  const key = `barrier:${unlocked ? 'open' : 'locked'}`;
+  const cached = textureCache.get(key);
+  if (cached && textureVersions.get(key) === proceduralVersion) return cached;
+  activeRegenerators.set(key, () => {
+    getBorderBarrierTexture(unlocked);
+  });
+
+  const size = 512;
+  const [c, ctx] = makeScaledCanvas(size, size, 512);
+  ctx.clearRect(0, 0, size, size);
+
+  const baseCol = unlocked ? 'rgba(16, 185, 129, ' : 'rgba(239, 68, 68, ';
+  const glowCol = unlocked ? 'rgba(52, 211, 153, ' : 'rgba(251, 146, 60, ';
+
+  // Vertical energetic plasma sheet
+  const grad = ctx.createLinearGradient(0, 0, 0, size);
+  grad.addColorStop(0, `${baseCol}0.08)`);
+  grad.addColorStop(0.5, `${baseCol}0.42)`);
+  grad.addColorStop(1, `${baseCol}0.08)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Arcane barrier lattices & runes
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = unlocked ? '#34d399' : '#f87171';
+  ctx.shadowColor = unlocked ? '#10b981' : '#ef4444';
+  ctx.shadowBlur = 8;
+
+  const cols = 8;
+  const stepX = size / cols;
+  for (let col = 0; col <= cols; col++) {
+    const x = col * stepX;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, size);
+    ctx.stroke();
+  }
+
+  // Warning chevron ribbons or gentle open wave curves
+  ctx.lineWidth = 3;
+  for (let y = 32; y < size; y += 64) {
+    ctx.beginPath();
+    for (let x = 0; x <= size; x += 32) {
+      const cy = unlocked ? y + Math.sin(x * 0.05) * 12 : y + ((x / 32) % 2 === 0 ? 14 : -14);
+      if (x === 0) ctx.moveTo(x, cy);
+      else ctx.lineTo(x, cy);
+    }
+    ctx.stroke();
+  }
+
+  // Central Seal
+  ctx.beginPath();
+  ctx.arc(size / 2, size / 2, 70, 0, Math.PI * 2);
+  ctx.strokeStyle = unlocked ? '#a7f3d0' : '#fde047';
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  ctx.font = 'bold 38px "Chakra Petch", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = unlocked ? '#6ee7b7' : '#fde047';
+  ctx.fillText(unlocked ? '✓ LIBRE' : '🔒 BLOQUEADO', size / 2, size / 2);
+
+  const tex = upsertCachedTexture(key, c, true, true, 1, 1);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+export function getBorderSignTexture(unlocked: boolean, toName: string, reqLevel: number): THREE.CanvasTexture {
+  const key = `bsign:${unlocked ? 'open' : 'locked'}:${toName}:${reqLevel}`;
+  const cached = textureCache.get(key);
+  if (cached && textureVersions.get(key) === proceduralVersion) return cached;
+  activeRegenerators.set(key, () => {
+    getBorderSignTexture(unlocked, toName, reqLevel);
+  });
+
+  const w = 512;
+  const h = 128;
+  const [c, ctx] = makeScaledCanvas(w, h, 512, 128);
+
+  ctx.fillStyle = 'rgba(10, 14, 22, 0.94)';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = unlocked ? '#34d399' : '#ef4444';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(4, 4, w - 8, h - 8);
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 26px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
+  ctx.fillStyle = unlocked ? '#6ee7b7' : '#f87171';
+  ctx.shadowColor = unlocked ? '#10b981' : '#dc2626';
+  ctx.shadowBlur = 8;
+  ctx.fillText(
+    unlocked ? `✓ ACCESO LIBRE · ${toName.toUpperCase()}` : `⚠️ ZONA PELIGROSA · REQUIERE NV. ${reqLevel}+`,
+    w / 2,
+    42
+  );
+
+  ctx.shadowBlur = 0;
+  ctx.font = '500 18px "Chakra Petch", "Plus Jakarta Sans", sans-serif';
+  ctx.fillStyle = '#fef3c7';
+  ctx.fillText(
+    unlocked ? 'Paso de frontera abierto a los aventureros' : `Derrota al Guardián de la zona anterior o sube a Nv. ${reqLevel}`,
+    w / 2,
+    86
+  );
+
+  return upsertCachedTexture(key, c, true);
 }
 
 export function disposeAllCachedTextures() {
@@ -2852,4 +3358,10 @@ export function disposeAllCachedTextures() {
     tex.dispose();
   }
   textureCache.clear();
+  textureVersions.clear();
+  activeRegenerators.clear();
+  for (const entry of badgeCache.values()) {
+    entry.texture.dispose();
+  }
+  badgeCache.clear();
 }

@@ -8,6 +8,12 @@ export class InputManager {
   public mouseNdcX = 0;
   public mouseNdcY = 0;
   public mouseActive = false;
+  public touchMoveRight = 0;
+  public touchMoveBack = 0;
+  public touchBasic = false;
+  public touchBlocking = false;
+  public touchJump = false;
+  public touchInteract = false;
   private prevGamepadButtons: boolean[] = [];
 
   private onKeyDown = (e: KeyboardEvent) => {
@@ -31,7 +37,22 @@ export class InputManager {
     this.justPressed.clear();
     this.mouseDownLeft = false;
     this.mouseDownRight = false;
+    this.resetTouchInputs();
   };
+
+  public resetTouchInputs() {
+    this.touchMoveRight = 0;
+    this.touchMoveBack = 0;
+    this.touchBasic = false;
+    this.touchBlocking = false;
+    this.touchJump = false;
+    this.touchInteract = false;
+  }
+
+  public setTouchJoystick(right: number, back: number) {
+    this.touchMoveRight = Math.max(-1, Math.min(1, right));
+    this.touchMoveBack = Math.max(-1, Math.min(1, back));
+  }
 
   public attach() {
     window.addEventListener('keydown', this.onKeyDown);
@@ -193,6 +214,9 @@ export class InputManager {
       rawBack += ly;
     }
 
+    rawRight += this.touchMoveRight;
+    rawBack += this.touchMoveBack;
+
     const rawMag = Math.hypot(rawRight, rawBack);
     if (rawMag > 1) {
       rawRight /= rawMag;
@@ -247,15 +271,26 @@ export class InputManager {
       basic:
         this.keys.has('KeyF') ||
         padBasic ||
-        (mode !== 'local' && (this.mouseDownLeft || this.keys.has('KeyJ'))),
-      blocking: mode !== 'local' && (this.mouseDownRight || this.keys.has('KeyX')),
+        this.touchBasic ||
+        (mode !== 'local' && this.mouseDownLeft),
+      blocking:
+        this.touchBlocking ||
+        (mode !== 'local' && (this.mouseDownRight || this.keys.has('KeyX'))),
       castSkillId: null,
-      jump: this.keys.has('Space') || padJump || (mode !== 'local' && this.keys.has('ShiftLeft')),
+      jump:
+        this.keys.has('Space') ||
+        padJump ||
+        this.touchJump ||
+        (mode !== 'local' && this.keys.has('ShiftLeft')),
       potionHp: false,
       potionMp: false,
       potionEnergy: false,
       potionSmart: padSmartPot,
-      interact: this.keys.has('KeyG') || padInteract || (mode !== 'local' && this.keys.has('Enter')),
+      interact:
+        this.keys.has('KeyG') ||
+        padInteract ||
+        this.touchInteract ||
+        (mode !== 'local' && this.keys.has('Enter')),
     };
   }
 

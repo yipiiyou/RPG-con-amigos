@@ -315,6 +315,7 @@ export interface PlayerEntity {
   returnX?: number;
   returnY?: number;
   escapeScrolls: number;
+  unlockedRegions?: string[];
 }
 
 export type PotionKind = 'hp' | 'mp' | 'energy' | 'escape';
@@ -520,7 +521,9 @@ export interface VisualEffect {
     | 'weak_crit'
     | 'chant_text'
     | 'hit_text'
-    | 'level_up';
+    | 'level_up'
+    | 'region_unlock'
+    | 'border_warning';
   skillId?: string;
   skillKind?: SkillEffectKind;
   pullRadius?: number;
@@ -705,6 +708,10 @@ export interface DungeonInstance {
   entranceTy?: number;
   nextPortalTx?: number;
   nextPortalTy?: number;
+  bossChestTx?: number;
+  bossChestTy?: number;
+  bossChestUnlocked?: boolean;
+  bossChestOpened?: boolean;
   color: string;
 }
 
@@ -804,6 +811,27 @@ export interface SavedGameRecord {
   source?: 'cloud' | 'local' | 'both';
 }
 
+export interface RtcSignalPayload {
+  sdp?: {
+    type: string;
+    sdp?: string;
+  };
+  candidate?: {
+    candidate?: string;
+    sdpMid?: string | null;
+    sdpMLineIndex?: number | null;
+    usernameFragment?: string | null;
+  };
+}
+
+export interface VoicePeerInfo {
+  playerId: string;
+  playerName: string;
+  classId: HeroClassId;
+  muted: boolean;
+  deafened: boolean;
+}
+
 export type ClientWsMessage =
   | { type: 'room:list' }
   | {
@@ -813,10 +841,20 @@ export type ClientWsMessage =
       classId: HeroClassId;
       maxPlayers: number;
       savedHero?: PlayerEntity;
+      sessionToken?: string;
     }
   | {
       type: 'room:join';
       code: string;
+      playerName: string;
+      classId: HeroClassId;
+      savedHero?: PlayerEntity;
+      sessionToken?: string;
+    }
+  | {
+      type: 'room:rejoin';
+      code: string;
+      sessionToken: string;
       playerName: string;
       classId: HeroClassId;
       savedHero?: PlayerEntity;
@@ -854,12 +892,31 @@ export type ClientWsMessage =
   | { type: 'player:trade_player'; targetPlayerId: string; etherCoins: number }
   | { type: 'room:reset_world' }
   | { type: 'chat:send'; text: string }
+  | { type: 'rtc:signal'; targetPlayerId: string; signal: RtcSignalPayload }
+  | { type: 'rtc:voice_state'; muted: boolean; deafened: boolean }
   | { type: 'ping'; ts: number };
 
 export type ServerWsMessage =
   | { type: 'room:list_result'; rooms: RoomSummary[] }
-  | { type: 'room:joined'; code: string; roomName: string; playerId: string; snapshot: GameSnapshot; chat: ChatMessage[] }
+  | {
+      type: 'room:joined';
+      code: string;
+      roomName: string;
+      playerId: string;
+      snapshot: GameSnapshot;
+      chat: ChatMessage[];
+      rejoined?: boolean;
+      sessionToken?: string;
+    }
   | { type: 'room:error'; message: string }
-  | { type: 'state:snapshot'; snapshot: GameSnapshot }
+  | { type: 'room:expired'; code: string; message: string }
+  | {
+      type: 'state:snapshot';
+      snapshot: GameSnapshot;
+      chestsOmitted?: boolean;
+      selfStaticOmitted?: boolean;
+    }
   | { type: 'chat:message'; message: ChatMessage }
+  | { type: 'rtc:peers'; peers: VoicePeerInfo[] }
+  | { type: 'rtc:signal'; fromPlayerId: string; signal: RtcSignalPayload }
   | { type: 'pong'; ts: number };

@@ -510,12 +510,58 @@ export function updateArcSlashRibbonMesh(
   mesh.scale.setScalar(scaleMult);
 }
 
-interface TransientVfxEntry {
-  kind: SkillVfxArchetype;
+interface PooledVfxSlot {
+  poolKey: string;
   group: THREE.Group;
+  active: boolean;
   age: number;
   maxAge: number;
   update: (u: number, worldTime: number) => void;
+  materials: THREE.Material[];
+}
+
+interface DashGhostSlot extends PooledVfxSlot {
+  mat: THREE.MeshBasicMaterial;
+  baseOpacity: number;
+}
+
+interface DashConeSlot extends PooledVfxSlot {
+  cone: THREE.Mesh;
+  coneMat: THREE.MeshBasicMaterial;
+  ring: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+}
+
+interface WaveSlashSlot extends PooledVfxSlot {
+  ribbon: THREE.Mesh;
+  primaryHex: number;
+  secondaryHex: number;
+}
+
+interface AerialAoeSlot extends PooledVfxSlot {
+  markRing: THREE.Mesh;
+  markMat: THREE.MeshBasicMaterial;
+  fillDisc: THREE.Mesh;
+  fillMat: THREE.MeshBasicMaterial;
+  skyCol: THREE.Mesh;
+  colMat: THREE.MeshBasicMaterial;
+  radius3: number;
+}
+
+interface BuffHealSlot extends PooledVfxSlot {
+  pillar: THREE.Mesh;
+  pillarMat: THREE.MeshBasicMaterial;
+  rings: THREE.Mesh[];
+  ringMats: THREE.MeshBasicMaterial[];
+  motes: THREE.Mesh[];
+  moteMat: THREE.MeshBasicMaterial;
+  radius3: number;
+}
+
+interface HeavySlamSlot extends PooledVfxSlot {
+  ring: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  crackMat: THREE.MeshBasicMaterial;
 }
 
 const sharedCombatGeo = {
@@ -533,11 +579,44 @@ const sharedCombatGeo = {
 
 export class CombatVfxManager {
   private scene: THREE.Scene;
-  private entries: TransientVfxEntry[] = [];
+  private activeSlots: PooledVfxSlot[] = [];
+  private freePools = new Map<string, PooledVfxSlot[]>();
+  private allSlots: PooledVfxSlot[] = [];
   private cameraShakeImpulse = 0;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
+  }
+
+  private acquireSlot<T extends PooledVfxSlot>(key: string, createFn: () => T): T {
+    const free = this.freePools.get(key);
+    if (free && free.length > 0) {
+      const slot = free.pop() as T;
+      slot.active = true;
+      slot.age = 0;
+      slot.group.visible = true;
+      this.activeSlots.push(slot);
+      return slot;
+    }
+    const created = createFn();
+    created.active = true;
+    created.age = 0;
+    created.group.visible = true;
+    this.scene.add(created.group);
+    this.allSlots.push(created);
+    this.activeSlots.push(created);
+    return created;
+  }
+
+  private releaseSlot(slot: PooledVfxSlot): void {
+    slot.active = false;
+    slot.group.visible = false;
+    let list = this.freePools.get(slot.poolKey);
+    if (!list) {
+      list = [];
+      this.freePools.set(slot.poolKey, list);
+    }
+    list.push(slot);
   }
 
   public consumeCameraShake(): number {
@@ -572,88 +651,113 @@ export class CombatVfxManager {
       const gy = THREE.MathUtils.lerp(startWy, endWy, t);
       const gz = THREE.MathUtils.lerp(startWz, endWz, t);
 
-      const g = new THREE.Group();
-      g.position.set(gx, gy, gz);
-      g.rotation.y = yaw;
+      const slot = this.acquireSlot<DashGhostSlot>('dash_ghost', () => {
+        const g = new THREE.Group();
+        const ghostMat = new THREE.MeshBasicMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0.5,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const torso = new THREE.Mesh(sharedCombatGeo.torso, ghostMat);
+        torso.position.y = 1.08;
+        torso.rotation.x = 0.38;
+        const head = new THREE.Mesh(sharedCombatGeo.head, ghostMat);
+        head.position.set(0, 1.56, 0.18);
+        const rArm = new THREE.Mesh(sharedCombatGeo.limb, ghostMat);
+        rArm.position.set(0.32, 1.16, 0.25);
+        rArm.rotation.x = -1.2;
+        const lArm = new THREE.Mesh(sharedCombatGeo.limb, ghostMat);
+        lArm.position.set(-0.32, 1.0, -0.2);
+        lArm.rotation.x = 0.7;
+        g.add(torso, head, rArm, lArm);
 
-      const ghostMat = new THREE.MeshBasicMaterial({
-        color: i % 2 === 0 ? palette.primaryHex : palette.secondaryHex,
-        transparent: true,
-        opacity: 0.52 - t * 0.1,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
+        const s: DashGhostSlot = {
+          poolKey: 'dash_ghost',
+          group: g,
+          active: true,
+          age: 0,
+          maxAge: 0.36,
+          mat: ghostMat,
+          baseOpacity: 0.48,
+          materials: [ghostMat],
+          update: (u) => {
+            s.mat.opacity = (1 - u) * s.baseOpacity;
+            s.group.scale.setScalar(1 + u * 0.16);
+          },
+        };
+        return s;
       });
 
-      const torso = new THREE.Mesh(sharedCombatGeo.torso, ghostMat);
-      torso.position.y = 1.08;
-      torso.rotation.x = 0.38;
-      const head = new THREE.Mesh(sharedCombatGeo.head, ghostMat);
-      head.position.set(0, 1.56, 0.18);
-      const rArm = new THREE.Mesh(sharedCombatGeo.limb, ghostMat);
-      rArm.position.set(0.32, 1.16, 0.25);
-      rArm.rotation.x = -1.2;
-      const lArm = new THREE.Mesh(sharedCombatGeo.limb, ghostMat);
-      lArm.position.set(-0.32, 1.0, -0.2);
-      lArm.rotation.x = 0.7;
-
-      g.add(torso, head, rArm, lArm);
-      this.scene.add(g);
-
-      this.entries.push({
-        kind: 'dash',
-        group: g,
-        age: 0,
-        maxAge: 0.36 + i * 0.05,
-        update: (u) => {
-          ghostMat.opacity = (1 - u) * (0.48 - t * 0.1);
-          g.scale.setScalar(1 + u * 0.16);
-        },
-      });
+      slot.group.position.set(gx, gy, gz);
+      slot.group.rotation.set(0, yaw, 0);
+      slot.group.scale.setScalar(1);
+      slot.mat.color.setHex(i % 2 === 0 ? palette.primaryHex : palette.secondaryHex);
+      slot.baseOpacity = 0.48 - t * 0.1;
+      slot.mat.opacity = slot.baseOpacity;
+      slot.maxAge = 0.36 + i * 0.05;
     }
 
-    // Piercing forward wind/elemental cone at the front tip
-    const coneGroup = new THREE.Group();
-    coneGroup.position.set(endWx, endWy + 1.05, endWz);
-    coneGroup.rotation.y = yaw;
-    const coneMat = new THREE.MeshBasicMaterial({
-      color: palette.primaryHex,
-      transparent: true,
-      opacity: 0.85,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const cone = new THREE.Mesh(sharedCombatGeo.cone, coneMat);
-    cone.rotation.x = Math.PI / 2;
-    cone.position.z = 0.95;
-    cone.scale.set(1.25, 1.75, 1.25);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: palette.accentHex,
-      transparent: true,
-      opacity: 0.9,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const ring = new THREE.Mesh(sharedCombatGeo.ring, ringMat);
-    ring.position.z = 0.45;
-    ring.scale.setScalar(0.78);
-    coneGroup.add(cone, ring);
-    this.scene.add(coneGroup);
+    const coneSlot = this.acquireSlot<DashConeSlot>('dash_cone', () => {
+      const coneGroup = new THREE.Group();
+      const coneMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const cone = new THREE.Mesh(sharedCombatGeo.cone, coneMat);
+      cone.rotation.x = Math.PI / 2;
+      cone.position.z = 0.95;
+      cone.scale.set(1.25, 1.75, 1.25);
 
-    this.entries.push({
-      kind: 'dash',
-      group: coneGroup,
-      age: 0,
-      maxAge: 0.32,
-      update: (u) => {
-        coneMat.opacity = (1 - u) * 0.85;
-        ringMat.opacity = (1 - u) * 0.9;
-        cone.position.z = 0.95 + u * 0.85;
-        cone.scale.set(1.25 * (1 - u * 0.25), 1.75 + u * 0.8, 1.25 * (1 - u * 0.25));
-        ring.scale.setScalar(0.78 + u * 1.1);
-      },
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(sharedCombatGeo.ring, ringMat);
+      ring.position.z = 0.45;
+      ring.scale.setScalar(0.78);
+      coneGroup.add(cone, ring);
+
+      const s: DashConeSlot = {
+        poolKey: 'dash_cone',
+        group: coneGroup,
+        active: true,
+        age: 0,
+        maxAge: 0.32,
+        cone,
+        coneMat,
+        ring,
+        ringMat,
+        materials: [coneMat, ringMat],
+        update: (u) => {
+          s.coneMat.opacity = (1 - u) * 0.85;
+          s.ringMat.opacity = (1 - u) * 0.9;
+          s.cone.position.z = 0.95 + u * 0.85;
+          s.cone.scale.set(1.25 * (1 - u * 0.25), 1.75 + u * 0.8, 1.25 * (1 - u * 0.25));
+          s.ring.scale.setScalar(0.78 + u * 1.1);
+        },
+      };
+      return s;
     });
+
+    coneSlot.group.position.set(endWx, endWy + 1.05, endWz);
+    coneSlot.group.rotation.set(0, yaw, 0);
+    coneSlot.coneMat.color.setHex(palette.primaryHex);
+    coneSlot.coneMat.opacity = 0.85;
+    coneSlot.ringMat.color.setHex(palette.accentHex);
+    coneSlot.ringMat.opacity = 0.9;
+    coneSlot.cone.position.z = 0.95;
+    coneSlot.cone.scale.set(1.25, 1.75, 1.25);
+    coneSlot.ring.scale.setScalar(0.78);
   }
 
   /**
@@ -667,39 +771,50 @@ export class CombatVfxManager {
     palette: CombatElementPalette,
     radius3 = 1.65
   ): void {
-    const g = new THREE.Group();
-    g.position.set(wx, wy + 1.05, wz);
-    g.rotation.y = yaw;
+    const slot = this.acquireSlot<WaveSlashSlot>('wave_slash', () => {
+      const g = new THREE.Group();
+      const ribbon = buildArcSlashRibbonMesh(1.65, Math.PI * 0.82, 0.52);
+      ribbon.visible = true;
+      g.add(ribbon);
 
-    const ribbon = buildArcSlashRibbonMesh(radius3, Math.PI * 0.82, 0.52);
-    ribbon.visible = true;
-    const mat = ribbon.material as THREE.ShaderMaterial;
+      const s: WaveSlashSlot = {
+        poolKey: 'wave_slash',
+        group: g,
+        active: true,
+        age: 0,
+        maxAge: 0.34,
+        ribbon,
+        primaryHex: 0xffffff,
+        secondaryHex: 0x38bdf8,
+        materials: [ribbon.material as THREE.Material],
+        update: (u) => {
+          updateArcSlashRibbonMesh(
+            s.ribbon,
+            true,
+            Math.min(0.99, u * 1.15),
+            s.primaryHex,
+            s.secondaryHex,
+            1,
+            0.12,
+            1 + u * 0.45,
+            0
+          );
+          s.ribbon.position.z = 0.25 + u * 1.75;
+        },
+      };
+      return s;
+    });
+
+    slot.group.position.set(wx, wy + 1.05, wz);
+    slot.group.rotation.set(0, yaw, 0);
+    slot.group.scale.setScalar(radius3 / 1.65);
+    slot.primaryHex = palette.primaryHex;
+    slot.secondaryHex = palette.secondaryHex;
+    const mat = slot.ribbon.material as THREE.ShaderMaterial;
     mat.uniforms.uPrimary.value.setHex(palette.primaryHex);
     mat.uniforms.uSecondary.value.setHex(palette.secondaryHex);
-
-    g.add(ribbon);
-    this.scene.add(g);
-
-    this.entries.push({
-      kind: 'wave_slash',
-      group: g,
-      age: 0,
-      maxAge: 0.34,
-      update: (u) => {
-        updateArcSlashRibbonMesh(
-          ribbon,
-          true,
-          Math.min(0.99, u * 1.15),
-          palette.primaryHex,
-          palette.secondaryHex,
-          1,
-          0.12,
-          1 + u * 0.45,
-          0
-        );
-        ribbon.position.z = 0.25 + u * 1.75;
-      },
-    });
+    slot.ribbon.visible = true;
+    slot.ribbon.position.z = 0.25;
   }
 
   /**
@@ -714,69 +829,87 @@ export class CombatVfxManager {
     palette: CombatElementPalette,
     isLocalCamera = true
   ): void {
-    const g = new THREE.Group();
-    g.position.set(tx, ty + 0.06, tz);
+    const slot = this.acquireSlot<AerialAoeSlot>('aerial_aoe', () => {
+      const g = new THREE.Group();
+      const markMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const markRing = new THREE.Mesh(sharedCombatGeo.ring, markMat);
+      markRing.rotation.x = -Math.PI / 2;
 
-    const markMat = new THREE.MeshBasicMaterial({
-      color: palette.primaryHex,
-      transparent: true,
-      opacity: 0.9,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
+      const fillMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.26,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const fillDisc = new THREE.Mesh(sharedCombatGeo.disc, fillMat);
+      fillDisc.rotation.x = -Math.PI / 2;
+
+      const colMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.88,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const skyCol = new THREE.Mesh(sharedCombatGeo.cylinder, colMat);
+      skyCol.position.y = 7.5;
+      g.add(markRing, fillDisc, skyCol);
+
+      const s: AerialAoeSlot = {
+        poolKey: 'aerial_aoe',
+        group: g,
+        active: true,
+        age: 0,
+        maxAge: 0.72,
+        markRing,
+        markMat,
+        fillDisc,
+        fillMat,
+        skyCol,
+        colMat,
+        radius3: 1.5,
+        materials: [markMat, fillMat, colMat],
+        update: (u, worldTime) => {
+          const drop = Math.min(1, u * 3.2);
+          s.skyCol.position.y = THREE.MathUtils.lerp(11.5, 4.5, drop);
+          const colW = Math.max(0.5, s.radius3 * 0.55) * (1 - u * 0.35);
+          s.skyCol.scale.set(colW, 12, colW);
+          s.colMat.opacity = (1 - u) * 0.92;
+          s.markMat.opacity = (1 - u) * 0.9;
+          s.fillMat.opacity = (1 - u) * 0.3;
+          s.markRing.rotation.z = worldTime * 3.0;
+          s.markRing.scale.setScalar(Math.max(1.2, s.radius3) * (0.92 + u * 0.25));
+        },
+      };
+      return s;
     });
-    const markRing = new THREE.Mesh(sharedCombatGeo.ring, markMat);
-    markRing.rotation.x = -Math.PI / 2;
-    markRing.scale.setScalar(Math.max(1.2, radius3));
 
-    const fillMat = new THREE.MeshBasicMaterial({
-      color: palette.secondaryHex,
-      transparent: true,
-      opacity: 0.26,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const fillDisc = new THREE.Mesh(sharedCombatGeo.disc, fillMat);
-    fillDisc.rotation.x = -Math.PI / 2;
-    fillDisc.scale.setScalar(Math.max(1.1, radius3 * 0.92));
-
-    const colMat = new THREE.MeshBasicMaterial({
-      color: palette.accentHex,
-      transparent: true,
-      opacity: 0.88,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const skyCol = new THREE.Mesh(sharedCombatGeo.cylinder, colMat);
-    skyCol.position.y = 7.5;
-    skyCol.scale.set(Math.max(0.7, radius3 * 0.42), 15, Math.max(0.7, radius3 * 0.42));
-
-    g.add(markRing, fillDisc, skyCol);
-    this.scene.add(g);
+    slot.group.position.set(tx, ty + 0.06, tz);
+    slot.radius3 = radius3;
+    slot.markMat.color.setHex(palette.primaryHex);
+    slot.markMat.opacity = 0.9;
+    slot.markRing.scale.setScalar(Math.max(1.2, radius3));
+    slot.fillMat.color.setHex(palette.secondaryHex);
+    slot.fillMat.opacity = 0.26;
+    slot.fillDisc.scale.setScalar(Math.max(1.1, radius3 * 0.92));
+    slot.colMat.color.setHex(palette.accentHex);
+    slot.colMat.opacity = 0.88;
+    slot.skyCol.position.y = 11.5;
+    slot.skyCol.scale.set(Math.max(0.7, radius3 * 0.42), 15, Math.max(0.7, radius3 * 0.42));
 
     if (isLocalCamera) {
       this.addCameraShake(0.22);
     }
-
-    this.entries.push({
-      kind: 'aerial_aoe',
-      group: g,
-      age: 0,
-      maxAge: 0.72,
-      update: (u, worldTime) => {
-        const drop = Math.min(1, u * 3.2);
-        skyCol.position.y = THREE.MathUtils.lerp(11.5, 4.5, drop);
-        const colW = Math.max(0.5, radius3 * 0.55) * (1 - u * 0.35);
-        skyCol.scale.set(colW, 12, colW);
-        colMat.opacity = (1 - u) * 0.92;
-        markMat.opacity = (1 - u) * 0.9;
-        fillMat.opacity = (1 - u) * 0.3;
-        markRing.rotation.z = worldTime * 3.0;
-        markRing.scale.setScalar(Math.max(1.2, radius3) * (0.92 + u * 0.25));
-      },
-    });
   }
 
   /**
@@ -790,82 +923,106 @@ export class CombatVfxManager {
     palette: CombatElementPalette,
     radius3 = 1.6
   ): void {
-    const g = new THREE.Group();
-    g.position.set(wx, wy + 0.05, wz);
-
-    const pillarMat = new THREE.MeshBasicMaterial({
-      color: palette.primaryHex,
-      transparent: true,
-      opacity: 0.52,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const pillar = new THREE.Mesh(sharedCombatGeo.cylinder, pillarMat);
-    pillar.position.y = 1.9;
-    pillar.scale.set(radius3 * 0.95, 3.8, radius3 * 0.95);
-    g.add(pillar);
-
-    const ringMats: THREE.MeshBasicMaterial[] = [];
-    const rings: THREE.Mesh[] = [];
-    for (let i = 0; i < 2; i++) {
-      const rm = new THREE.MeshBasicMaterial({
-        color: i === 0 ? palette.primaryHex : palette.accentHex,
+    const slot = this.acquireSlot<BuffHealSlot>('buff_heal', () => {
+      const g = new THREE.Group();
+      const pillarMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
         transparent: true,
-        opacity: 0.88,
+        opacity: 0.52,
         blending: THREE.AdditiveBlending,
         side: THREE.DoubleSide,
         depthWrite: false,
       });
-      const r = new THREE.Mesh(sharedCombatGeo.ring, rm);
-      r.rotation.x = -Math.PI / 2;
-      r.position.y = 0.08 + i * 0.12;
-      g.add(r);
-      ringMats.push(rm);
-      rings.push(r);
-    }
+      const pillar = new THREE.Mesh(sharedCombatGeo.cylinder, pillarMat);
+      pillar.position.y = 1.9;
+      g.add(pillar);
 
-    const motes: THREE.Mesh[] = [];
-    const moteMat = new THREE.MeshBasicMaterial({
-      color: palette.accentHex,
-      transparent: true,
-      opacity: 0.95,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
+      const ringMats: THREE.MeshBasicMaterial[] = [];
+      const rings: THREE.Mesh[] = [];
+      for (let i = 0; i < 2; i++) {
+        const rm = new THREE.MeshBasicMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0.88,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const r = new THREE.Mesh(sharedCombatGeo.ring, rm);
+        r.rotation.x = -Math.PI / 2;
+        r.position.y = 0.08 + i * 0.12;
+        g.add(r);
+        ringMats.push(rm);
+        rings.push(r);
+      }
+
+      const motes: THREE.Mesh[] = [];
+      const moteMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      for (let i = 0; i < 8; i++) {
+        const m = new THREE.Mesh(sharedCombatGeo.octa, moteMat);
+        m.scale.setScalar(0.55);
+        g.add(m);
+        motes.push(m);
+      }
+
+      const s: BuffHealSlot = {
+        poolKey: 'buff_heal',
+        group: g,
+        active: true,
+        age: 0,
+        maxAge: 0.85,
+        pillar,
+        pillarMat,
+        rings,
+        ringMats,
+        motes,
+        moteMat,
+        radius3: 1.6,
+        materials: [pillarMat, ...ringMats, moteMat],
+        update: (u, worldTime) => {
+          const fade = u < 0.2 ? u / 0.2 : 1 - (u - 0.2) / 0.8;
+          s.pillarMat.opacity = Math.max(0, fade * 0.45);
+          s.pillar.scale.set(
+            s.radius3 * (0.9 + u * 0.4),
+            3.6 + u * 1.4,
+            s.radius3 * (0.9 + u * 0.4)
+          );
+          for (let i = 0; i < s.rings.length; i++) {
+            const ru = (u + i * 0.22) % 1;
+            s.rings[i].scale.setScalar(0.65 + ru * s.radius3 * 1.35);
+            s.rings[i].position.y = 0.08 + u * (1.2 + i * 0.6);
+            s.ringMats[i].opacity = (1 - u) * 0.85;
+          }
+          s.moteMat.opacity = Math.max(0, fade);
+          for (let i = 0; i < s.motes.length; i++) {
+            const a = worldTime * 4.2 + (i * Math.PI * 2) / s.motes.length;
+            const r = s.radius3 * (0.68 + Math.sin(u * Math.PI) * 0.3);
+            s.motes[i].position.set(
+              Math.cos(a) * r,
+              0.25 + u * 2.4 + (i % 3) * 0.25,
+              Math.sin(a) * r
+            );
+            s.motes[i].rotation.y = worldTime * 5;
+          }
+        },
+      };
+      return s;
     });
-    for (let i = 0; i < 8; i++) {
-      const m = new THREE.Mesh(sharedCombatGeo.octa, moteMat);
-      m.scale.setScalar(0.55);
-      g.add(m);
-      motes.push(m);
-    }
 
-    this.scene.add(g);
-
-    this.entries.push({
-      kind: 'buff_heal',
-      group: g,
-      age: 0,
-      maxAge: 0.85,
-      update: (u, worldTime) => {
-        const fade = u < 0.2 ? u / 0.2 : 1 - (u - 0.2) / 0.8;
-        pillarMat.opacity = Math.max(0, fade * 0.45);
-        pillar.scale.set(radius3 * (0.9 + u * 0.4), 3.6 + u * 1.4, radius3 * (0.9 + u * 0.4));
-        for (let i = 0; i < rings.length; i++) {
-          const ru = (u + i * 0.22) % 1;
-          rings[i].scale.setScalar(0.65 + ru * radius3 * 1.35);
-          rings[i].position.y = 0.08 + u * (1.2 + i * 0.6);
-          ringMats[i].opacity = (1 - u) * 0.85;
-        }
-        moteMat.opacity = Math.max(0, fade);
-        for (let i = 0; i < motes.length; i++) {
-          const a = worldTime * 4.2 + (i * Math.PI * 2) / motes.length;
-          const r = radius3 * (0.68 + Math.sin(u * Math.PI) * 0.3);
-          motes[i].position.set(Math.cos(a) * r, 0.25 + u * 2.4 + (i % 3) * 0.25, Math.sin(a) * r);
-          motes[i].rotation.y = worldTime * 5;
-        }
-      },
-    });
+    slot.group.position.set(wx, wy + 0.05, wz);
+    slot.radius3 = radius3;
+    slot.pillarMat.color.setHex(palette.primaryHex);
+    slot.pillarMat.opacity = 0.52;
+    slot.pillar.scale.set(radius3 * 0.95, 3.8, radius3 * 0.95);
+    slot.ringMats[0].color.setHex(palette.primaryHex);
+    slot.ringMats[1].color.setHex(palette.accentHex);
+    slot.moteMat.color.setHex(palette.accentHex);
   }
 
   /**
@@ -880,93 +1037,98 @@ export class CombatVfxManager {
     palette: CombatElementPalette,
     isLocalCamera = true
   ): void {
-    const g = new THREE.Group();
+    const slot = this.acquireSlot<HeavySlamSlot>('heavy_melee', () => {
+      const g = new THREE.Group();
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(sharedCombatGeo.ring, ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      g.add(ring);
+
+      const crackMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.88,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      for (let i = 0; i < 6; i++) {
+        const a = ((i - 2.5) / 5) * Math.PI * 0.9;
+        const crack = new THREE.Mesh(sharedCombatGeo.crackPlane, crackMat);
+        crack.rotation.x = -Math.PI / 2;
+        crack.rotation.z = a;
+        crack.position.set(Math.sin(a) * 0.72, 0.02, Math.cos(a) * 0.72);
+        g.add(crack);
+      }
+
+      const s: HeavySlamSlot = {
+        poolKey: 'heavy_melee',
+        group: g,
+        active: true,
+        age: 0,
+        maxAge: 0.56,
+        ring,
+        ringMat,
+        crackMat,
+        materials: [ringMat, crackMat],
+        update: (u) => {
+          s.ring.scale.setScalar(0.5 + u * 2.5);
+          s.ringMat.opacity = (1 - u) * 0.92;
+          s.crackMat.opacity = (1 - u) * 0.88;
+          s.group.scale.set(1 + u * 0.25, 1, 1 + u * 0.35);
+        },
+      };
+      return s;
+    });
+
     const fwdX = Math.sin(yaw);
     const fwdZ = Math.cos(yaw);
-    g.position.set(wx + fwdX * 1.35, wy + 0.06, wz + fwdZ * 1.35);
-    g.rotation.y = yaw;
-
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: palette.primaryHex,
-      transparent: true,
-      opacity: 0.92,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const ring = new THREE.Mesh(sharedCombatGeo.ring, ringMat);
-    ring.rotation.x = -Math.PI / 2;
-    g.add(ring);
-
-    const crackMat = new THREE.MeshBasicMaterial({
-      color: palette.secondaryHex,
-      transparent: true,
-      opacity: 0.88,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    for (let i = 0; i < 6; i++) {
-      const a = ((i - 2.5) / 5) * Math.PI * 0.9;
-      const crack = new THREE.Mesh(sharedCombatGeo.crackPlane, crackMat);
-      crack.rotation.x = -Math.PI / 2;
-      crack.rotation.z = a;
-      crack.position.set(Math.sin(a) * 0.72, 0.02, Math.cos(a) * 0.72);
-      g.add(crack);
-    }
-
-    this.scene.add(g);
+    slot.group.position.set(wx + fwdX * 1.35, wy + 0.06, wz + fwdZ * 1.35);
+    slot.group.rotation.set(0, yaw, 0);
+    slot.group.scale.set(1, 1, 1);
+    slot.ringMat.color.setHex(palette.primaryHex);
+    slot.ringMat.opacity = 0.92;
+    slot.crackMat.color.setHex(palette.secondaryHex);
+    slot.crackMat.opacity = 0.88;
     if (isLocalCamera) {
       this.addCameraShake(0.18);
     }
-
-    this.entries.push({
-      kind: 'heavy_melee',
-      group: g,
-      age: 0,
-      maxAge: 0.56,
-      update: (u) => {
-        ring.scale.setScalar(0.5 + u * 2.5);
-        ringMat.opacity = (1 - u) * 0.92;
-        crackMat.opacity = (1 - u) * 0.88;
-        g.scale.set(1 + u * 0.25, 1, 1 + u * 0.35);
-      },
-    });
   }
 
   public update(dt: number, worldTime: number): void {
-    for (let i = this.entries.length - 1; i >= 0; i--) {
-      const entry = this.entries[i];
-      entry.age += dt;
-      const u = entry.age / Math.max(0.01, entry.maxAge);
+    for (let i = this.activeSlots.length - 1; i >= 0; i--) {
+      const slot = this.activeSlots[i];
+      slot.age += dt;
+      const u = slot.age / Math.max(0.01, slot.maxAge);
       if (u >= 1) {
-        this.disposeEntry(entry);
-        this.entries.splice(i, 1);
+        this.releaseSlot(slot);
+        this.activeSlots.splice(i, 1);
       } else {
-        entry.update(u, worldTime);
+        slot.update(u, worldTime);
       }
     }
-  }
-
-  private disposeEntry(entry: TransientVfxEntry): void {
-    this.scene.remove(entry.group);
-    const mats = new Set<THREE.Material>();
-    entry.group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        if (Array.isArray(obj.material)) {
-          for (const m of obj.material) mats.add(m);
-        } else if (obj.material) {
-          mats.add(obj.material);
-        }
-      }
-    });
-    for (const m of mats) m.dispose();
   }
 
   public dispose(): void {
-    for (let i = 0; i < this.entries.length; i++) {
-      this.disposeEntry(this.entries[i]);
+    for (let i = 0; i < this.allSlots.length; i++) {
+      const slot = this.allSlots[i];
+      this.scene.remove(slot.group);
+      for (const m of slot.materials) {
+        m.dispose();
+      }
+      if (slot.poolKey === 'wave_slash') {
+        (slot as WaveSlashSlot).ribbon.geometry.dispose();
+      }
     }
-    this.entries = [];
+    this.activeSlots = [];
+    this.freePools.clear();
+    this.allSlots = [];
   }
 }

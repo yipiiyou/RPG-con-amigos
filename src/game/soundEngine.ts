@@ -56,6 +56,16 @@ export class ProceduralSoundEngine {
     gain: GainNode;
     startTime: number;
   } | null = null;
+  private sfxCooldowns = new Map<string, number>();
+
+  private canPlaySfx(key: string, minGapMs: number): boolean {
+    if (!this._enabled) return false;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const prev = this.sfxCooldowns.get(key) ?? -1e9;
+    if (now - prev < minGapMs) return false;
+    this.sfxCooldowns.set(key, now);
+    return true;
+  }
 
   constructor() {
     try {
@@ -542,6 +552,7 @@ export class ProceduralSoundEngine {
   }
 
   public playShieldBlock(heavy = false): void {
+    if (!this.canPlaySfx('block', 50)) return;
     const base = heavy ? 540 : 720;
     this.playTone(base, base * 0.88, 0.2, 'triangle', 0.1);
     this.playTone(base * 1.62, base * 1.5, 0.24, 'sine', 0.075, 0.01);
@@ -558,16 +569,19 @@ export class ProceduralSoundEngine {
   }
 
   public playResisted(): void {
+    if (!this.canPlaySfx('resist', 65)) return;
     this.playTone(320, 480, 0.1, 'sine', 0.055);
     this.playTone(480, 290, 0.12, 'triangle', 0.045, 0.04);
   }
 
   public playHit(): void {
+    if (!this.canPlaySfx('hit', 45)) return;
     this.playTone(210, 75, 0.09, 'sawtooth', 0.075);
     this.playFilteredNoise(900, 220, 0.07, 'lowpass', 0.065, 1.5);
   }
 
   public playCrit(): void {
+    if (!this.canPlaySfx('crit', 55)) return;
     this.playTone(340, 95, 0.14, 'sawtooth', 0.095);
     this.playTone(880, 1320, 0.12, 'triangle', 0.075);
     this.playFilteredNoise(2400, 500, 0.12, 'bandpass', 0.095, 2.0);
@@ -769,6 +783,7 @@ export class ProceduralSoundEngine {
   }
 
   public playCoins(): void {
+    if (!this.canPlaySfx('coins', 55)) return;
     this.playTone(1568, 1760, 0.08, 'sine', 0.065);
     this.playTone(2093, 2349, 0.11, 'sine', 0.055, 0.05);
     this.playTone(2637, 2637, 0.14, 'triangle', 0.04, 0.09);
@@ -796,18 +811,36 @@ export class ProceduralSoundEngine {
   }
 
   public playPickup(): void {
+    if (!this.canPlaySfx('pickup', 45)) return;
     this.playTone(580, 920, 0.09, 'sine', 0.06);
   }
 
   public playWeakCrit(): void {
+    if (!this.canPlaySfx('weak_crit', 55)) return;
     this.playTone(620, 1240, 0.14, 'triangle', 0.085);
     this.playTone(930, 1560, 0.18, 'sine', 0.075, 0.03);
     this.playFilteredNoise(2400, 900, 0.16, 'bandpass', 0.07, 2.5);
   }
 
   public playAbsorb(): void {
+    if (!this.canPlaySfx('absorb', 60)) return;
     this.playTone(320, 560, 0.22, 'sine', 0.06);
     this.playTone(480, 720, 0.24, 'triangle', 0.045, 0.04);
+  }
+
+  public playChestUnlock(): void {
+    // Crisp lock-release click followed by radiant golden chest chord
+    this.playFilteredNoise(2600, 1200, 0.08, 'bandpass', 0.075, 2.2);
+    this.playTone(523.25, 587.33, 0.16, 'triangle', 0.085, 0.04);
+    this.playTone(659.25, 783.99, 0.22, 'triangle', 0.085, 0.11);
+    this.playTone(1046.5, 1318.5, 0.42, 'sine', 0.09, 0.18);
+  }
+
+  public playChestLocked(): void {
+    // Heavy iron chain rattle / sealed padlock thud
+    this.playTone(145, 92, 0.14, 'sawtooth', 0.065);
+    this.playTone(110, 78, 0.16, 'triangle', 0.07, 0.05);
+    this.playFilteredNoise(950, 420, 0.12, 'bandpass', 0.06, 3.0, 0.02);
   }
 }
 

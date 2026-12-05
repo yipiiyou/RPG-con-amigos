@@ -20,7 +20,6 @@ import {
   getItemGridDimensions,
   getItemPowerScore,
   getItemRepairCost,
-  getItemSellGold,
   getItemSpaceCost,
   getItemSpaceSpec,
   getPlayerTotalRepairCost,
@@ -31,7 +30,6 @@ import {
 } from './classes.ts';
 import {
   EXCHANGE_GOLD_PER_ETHER,
-  EXCHANGE_SELL_ETHER_TO_GOLD,
   WORLD_NPCS,
   getNpcById,
   getNpcShopSkills,
@@ -81,7 +79,6 @@ import {
   OCEAN_WATER_Y,
   SAFE_CITIES,
   TILE_CHEST,
-  TILE_CRATE,
   TILE_SHRINE,
   TILE_SIZE,
   TILE_WAYSTONE,
@@ -92,6 +89,7 @@ import {
   findDungeonSpawnSpot,
   generateDungeonLayout,
   getBuildingAt,
+  getDetailedBiomeAt,
   getSafeCityAt,
   getSimGroundHeightForWorld,
   getTerrainElevationAtTile,
@@ -99,6 +97,15 @@ import {
   isInTown,
   isTileSolid,
 } from './worldMap.ts';
+import {
+  BIOME_PROGRESSION_ORDER,
+  getBiomeForDungeonZone,
+  getRegionTierIndex,
+  getRegionUnlockRequirement,
+  isRegionUnlockedForPlayer,
+  syncPlayerUnlockedRegions,
+  unlockNextRegionAfterBoss,
+} from './progression.ts';
 
 let uidCounter = 1;
 function nextId(prefix: string): string {
@@ -118,6 +125,14 @@ export function xpForNextLevel(level: number): number {
   const lv = Math.max(1, level);
   return Math.floor(150 * Math.pow(lv, 1.75));
 }
+
+// 1 Three.js world unit = 24 simulation px (SIM_TILE_WORLD_UNITS = 2.0, TILE_SIZE = 48)
+const WORLD_UNIT_IN_SIM = TILE_SIZE / 2;
+const WILD_SPAWN_RADIUS_SIM = 120 * WORLD_UNIT_IN_SIM; // 120 world units (2880 sim px)
+const WILD_DESPAWN_RADIUS_SIM = 160 * WORLD_UNIT_IN_SIM; // 160 world units (3840 sim px)
+const ENTITY_HIBERNATE_RADIUS_SIM = 100 * WORLD_UNIT_IN_SIM; // 100 world units (2400 sim px)
+const LOOT_MAGNET_RADIUS_SIM = 3.5 * WORLD_UNIT_IN_SIM; // 3.5 world units (84 sim px)
+const LOOT_COLLECT_RADIUS_SIM = 22;
 
 const ALL_EQUIPMENT_SLOTS: ItemSlot[] = [
   'weapon',
@@ -392,7 +407,9 @@ export function createPlayer(
     returnX: undefined,
     returnY: undefined,
     escapeScrolls: 0,
+    unlockedRegions: ['meadows'],
   };
+  syncPlayerUnlockedRegions(player);
   const d = getDerivedStats(player);
   player.maxHp = d.maxHp;
   player.hp = d.maxHp;
@@ -639,6 +656,14 @@ export function sanitizeSavedPlayer(
     );
     base.discoveredWaystones = Array.from(new Set(['ws_town', ...wsList]));
   }
+  if (Array.isArray(obj.unlockedRegions)) {
+    const validBiomes = new Set<string>(BIOME_PROGRESSION_ORDER);
+    const list = obj.unlockedRegions.filter(
+      (r): r is string => typeof r === 'string' && validBiomes.has(r)
+    );
+    base.unlockedRegions = Array.from(new Set(['meadows', ...list]));
+  }
+  syncPlayerUnlockedRegions(base);
   if (Array.isArray(obj.completedQuestIds)) {
     base.completedQuestIds = Array.from(
       new Set(
@@ -695,7 +720,7 @@ export function sanitizeSavedPlayer(
       const ctx = Math.floor(candX / TILE_SIZE);
       const cty = Math.floor(candY / TILE_SIZE);
       const t = worldMap.tiles[cty * worldMap.width + ctx];
-      if (!isTileSolid(t) && t !== TILE_CRATE && t !== TILE_CHEST && getTerrainElevationAtTile(ctx + 0.5, cty + 0.5) > OCEAN_WATER_Y + 0.08) {
+      if (!isTileSolid(t) && t !== TILE_CHEST && getTerrainElevationAtTile(ctx + 0.5, cty + 0.5) > OCEAN_WATER_Y + 0.08) {
         validSpot = true;
       }
     }
@@ -1056,6 +1081,16 @@ interface RespawnJob {
   timer: number;
 }
 
+interface WildSpawnSlot {
+  spawnIndex: number;
+  type: EnemyType;
+  tx: number;
+  ty: number;
+  wx: number;
+  wy: number;
+  level: number;
+}
+
 export class RpgSimulation {
   public snapshot: GameSnapshot;
   public mapData = createWorldMap();
@@ -1064,7 +1099,18 @@ export class RpgSimulation {
   private weaponSwingAcc = new Map<string, number>();
   private enemyWeaknessHits = new Map<string, number>();
   private respawnQueue: RespawnJob[] = [];
-  private crateRespawnQueue: { key: string; timer: number }[] = [];
+  private wildSpawnSlots: WildSpawnSlot[] = [];
+  private wildRespawnBlockedUntil = new Map<number, number>();
+  private maxWildEnemies = 25;
+  private wildSpawnSyncTimer = 0;
+  private lastBagFullWarnAt = new Map<string, number>();
+  private lastBossChestWarnAt = new Map<string, number>();
+  private lastBorderWarnAt = new Map<string, number>();
+  private manualDropGrace = new Map<string, { playerId: string; until: number }>();
+  private openedChestSet = new Set<string>();
+  private playerDerivedCache = new Map<string, ReturnType<typeof getDerivedStats>>();
+  private playerInTownCache = new Map<string, boolean>();
+  private enemyByIdCache = new Map<string, EnemyEntity>();
   private herbRespawnQueue: { id: string; kind: 'herb_medicinal' | 'herb_mana' | 'herb_vigor'; x: number; y: number; timer: number }[] = [];
   private dungeonZoneTimers: Record<DungeonZoneId, number> = {
     meadows: 45,
@@ -1075,15 +1121,61 @@ export class RpgSimulation {
     crimson: 62,
   };
 
+  private markChestOpened(key: string): void {
+    if (!this.openedChestSet.has(key)) {
+      this.openedChestSet.add(key);
+      this.snapshot.openedChests.push(key);
+    }
+  }
+
   constructor(mode: GameMode) {
     this.snapshot = this.createInitialSnapshot(mode);
     this.spawnInitialDungeons();
   }
 
+  public setWildEnemyPreset(preset: 'low' | 'medium' | 'high'): void {
+    const cap = preset === 'low' ? 14 : preset === 'medium' ? 25 : 40;
+    this.setWildEnemyCap(cap);
+  }
+
+  public setWildEnemyCap(cap: number): void {
+    this.maxWildEnemies = Math.max(12, Math.min(40, Math.round(cap)));
+    this.wildSpawnSyncTimer = 0;
+    if (this.snapshot.players.length > 0) {
+      this.syncWildEnemySpawns(true);
+    }
+  }
+
+  private isFixedWorldBossSpawn(type: EnemyType): boolean {
+    return type === 'demon_king' || type === 'warden';
+  }
+
+  private isProtectedEnemy(e: EnemyEntity): boolean {
+    return Boolean(e.isBoss || e.dungeonId || e.type === 'demon_king' || e.type === 'warden');
+  }
+
   private createInitialSnapshot(mode: GameMode): GameSnapshot {
-    const enemies = this.mapData.spawns.map((s, idx) =>
-      createEnemy(idx, s.type, s.tx, s.ty, s.level)
-    );
+    this.openedChestSet.clear();
+    // Only instantiate permanent World Bosses (Wardens & Rey Demonio) globally.
+    // Common wild monsters spawn/despawn dynamically within SPAWN_RADIUS around players.
+    const enemies: EnemyEntity[] = [];
+    this.wildSpawnSlots = [];
+    for (let idx = 0; idx < this.mapData.spawns.length; idx++) {
+      const s = this.mapData.spawns[idx];
+      if (this.isFixedWorldBossSpawn(s.type)) {
+        enemies.push(createEnemy(idx, s.type, s.tx, s.ty, s.level));
+      } else {
+        this.wildSpawnSlots.push({
+          spawnIndex: idx,
+          type: s.type,
+          tx: s.tx,
+          ty: s.ty,
+          wx: s.tx * TILE_SIZE + TILE_SIZE / 2,
+          wy: s.ty * TILE_SIZE + TILE_SIZE / 2,
+          level: s.level,
+        });
+      }
+    }
     const herbs = this.mapData.herbSpawns.map((h) => ({
       id: h.id,
       kind: h.kind,
@@ -1200,6 +1292,7 @@ export class RpgSimulation {
     const slotIndex = this.snapshot.players.length;
     const player = createPlayer(id, slotIndex, name, classId);
     this.snapshot.players.push(player);
+    this.syncWildEnemySpawns(true);
     return player;
   }
 
@@ -1213,7 +1306,107 @@ export class RpgSimulation {
     const slotIndex = this.snapshot.players.length;
     const player = sanitizeSavedPlayer(saved, id, slotIndex, preserveWorldCoords);
     this.snapshot.players.push(player);
+    this.syncWildEnemySpawns(true);
     return player;
+  }
+
+  private syncWildEnemySpawns(forceInitial: boolean): void {
+    const overworldPlayers = this.snapshot.players.filter((p) => !p.activeDungeonId);
+    if (this.snapshot.mode === 'online') {
+      const targetOnlineCap = Math.min(40, Math.max(25, 19 + this.snapshot.players.length * 6));
+      this.maxWildEnemies = targetOnlineCap;
+    }
+
+    const now = this.snapshot.time;
+    for (const [spIdx, blockedUntil] of this.wildRespawnBlockedUntil) {
+      if (blockedUntil <= now) {
+        this.wildRespawnBlockedUntil.delete(spIdx);
+      }
+    }
+
+    const activeSpawnIndices = new Set<number>();
+    const keptEnemies: EnemyEntity[] = [];
+    const commonWild: Array<{ enemy: EnemyEntity; minDist: number }> = [];
+    let activeWildDragons = 0;
+
+    for (const e of this.snapshot.enemies) {
+      if (this.isProtectedEnemy(e)) {
+        keptEnemies.push(e);
+        if (e.spawnIndex >= 0) activeSpawnIndices.add(e.spawnIndex);
+        if (!e.dungeonId && e.type === 'dragon') activeWildDragons++;
+        continue;
+      }
+
+      let minDist = Infinity;
+      for (const p of overworldPlayers) {
+        const d = dist(e.x, e.y, p.x, p.y);
+        if (d < minDist) minDist = d;
+      }
+
+      if (minDist > WILD_DESPAWN_RADIUS_SIM) {
+        // Recycle common wild monster beyond DESPAWN_RADIUS without respawn cooldown
+        continue;
+      }
+
+      keptEnemies.push(e);
+      commonWild.push({ enemy: e, minDist });
+      if (e.spawnIndex >= 0) activeSpawnIndices.add(e.spawnIndex);
+    }
+
+    // Enforce simultaneous cap for common wild enemies
+    if (commonWild.length > this.maxWildEnemies) {
+      commonWild.sort((a, b) => b.minDist - a.minDist);
+      const excessCount = commonWild.length - this.maxWildEnemies;
+      const removeIds = new Set<string>();
+      for (let i = 0; i < commonWild.length && removeIds.size < excessCount; i++) {
+        removeIds.add(commonWild[i].enemy.id);
+      }
+      this.snapshot.enemies = keptEnemies.filter((e) => !removeIds.has(e.id));
+    } else {
+      this.snapshot.enemies = keptEnemies;
+    }
+
+    if (overworldPlayers.length === 0) return;
+
+    const currentCommonCount = this.snapshot.enemies.filter((e) => !this.isProtectedEnemy(e)).length;
+    const needed = this.maxWildEnemies - currentCommonCount;
+    if (needed <= 0) return;
+
+    const minSafeBuffer = forceInitial ? 0 : TILE_SIZE * 8;
+    const candidates: Array<{ slot: WildSpawnSlot; minDist: number }> = [];
+
+    for (const slot of this.wildSpawnSlots) {
+      if (activeSpawnIndices.has(slot.spawnIndex)) continue;
+      if ((this.wildRespawnBlockedUntil.get(slot.spawnIndex) ?? 0) > now) continue;
+      if (slot.type === 'dragon' && activeWildDragons >= 3) continue;
+
+      let minDist = Infinity;
+      for (const p of overworldPlayers) {
+        const d = dist(slot.wx, slot.wy, p.x, p.y);
+        if (d < minDist) minDist = d;
+      }
+      if (minDist <= WILD_SPAWN_RADIUS_SIM && minDist >= minSafeBuffer) {
+        candidates.push({ slot, minDist });
+      }
+    }
+
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => a.minDist - b.minDist);
+
+    const batchLimit = forceInitial ? needed : Math.min(needed, 6);
+    let spawned = 0;
+    for (let i = 0; i < candidates.length && spawned < batchLimit; i++) {
+      const { slot } = candidates[i];
+      if (slot.type === 'dragon') {
+        if (activeWildDragons >= 3) continue;
+        activeWildDragons++;
+      }
+      this.snapshot.enemies.push(
+        createEnemy(slot.spawnIndex, slot.type, slot.tx, slot.ty, slot.level)
+      );
+      activeSpawnIndices.add(slot.spawnIndex);
+      spawned++;
+    }
   }
 
   public restoreWorldState(ws: SavedWorldState): void {
@@ -1230,16 +1423,10 @@ export class RpgSimulation {
         }
       }
       this.snapshot.openedChests = Array.from(seen).slice(0, 600);
+      this.openedChestSet = new Set(this.snapshot.openedChests);
     }
     if (Array.isArray(ws.brokenCrates)) {
-      const seen = new Set<string>();
-      for (const k of ws.brokenCrates) {
-        if (typeof k === 'string' && k.length > 0 && k.length <= 40 && !k.includes(':')) {
-          seen.add(k);
-        }
-      }
-      this.snapshot.brokenCrates = Array.from(seen).slice(0, 600);
-      this.crateRespawnQueue = this.snapshot.brokenCrates.map((key) => ({ key, timer: 45 }));
+      this.snapshot.brokenCrates = [];
     }
   }
 
@@ -1552,20 +1739,8 @@ export class RpgSimulation {
       });
       return true;
     } else {
-      if (p.etherCoins < cleanAmt) return false;
-      p.etherCoins -= cleanAmt;
-      const gainedGold = cleanAmt * EXCHANGE_SELL_ETHER_TO_GOLD;
-      p.gold += gainedGold;
-      this.pushEffect({
-        kind: 'hit_text',
-        x: p.x,
-        y: p.y - 24,
-        text: `+${gainedGold} Oro`,
-        color: '#fbbf24',
-        life: 1.0,
-        maxLife: 1.0,
-      });
-      return true;
+      // Gold can only be obtained from Chests and Quests
+      return false;
     }
   }
 
@@ -1615,12 +1790,27 @@ export class RpgSimulation {
     if (!p.discoveredWaystones.includes(waystoneId)) return false;
     const ws = WORLD_WAYSTONES.find((w) => w.id === waystoneId);
     if (!ws) return false;
+    const wsBiome = getDetailedBiomeAt(ws.tx, ws.ty);
+    if (!isRegionUnlockedForPlayer(p, wsBiome)) {
+      const req = getRegionUnlockRequirement(wsBiome);
+      this.pushEffect({
+        kind: 'border_warning',
+        x: p.x,
+        y: p.y - 24,
+        text: `⚠️ ${req.name} bloqueada: Nv. ${req.requiredLevel}+ o derrota al Jefe de ${req.prevBiomeName ?? 'la zona anterior'}`,
+        color: '#f87171',
+        life: 2.2,
+        maxLife: 2.2,
+      });
+      return false;
+    }
     p.x = ws.tx * TILE_SIZE + TILE_SIZE / 2;
     p.y = ws.ty * TILE_SIZE + TILE_SIZE / 2;
     const cityAtWs = SAFE_CITIES.find((c) => c.waystoneId === ws.id);
     if (cityAtWs) {
       p.lastSafeCityId = cityAtWs.id;
     }
+    this.syncWildEnemySpawns(true);
     this.pushEffect({
       kind: 'shield',
       x: p.x,
@@ -1662,6 +1852,7 @@ export class RpgSimulation {
       p.pendingCast = null;
       p.activeChannel = null;
       p.potionCooldown = 1.2;
+      this.syncWildEnemySpawns(true);
       this.pushEffect({ kind: 'shield', x: p.x, y: p.y, radius: 48, color: '#c084fc', life: 0.75, maxLife: 0.75 });
       this.pushEffect({ kind: 'level_up', x: p.x, y: p.y - 26, text: '¡Escapaste de la mazmorra!', color: '#c084fc', life: 1.6, maxLife: 1.6 });
       return true;
@@ -2291,17 +2482,28 @@ export class RpgSimulation {
     if (idx === -1) return false;
     if (p.inventory[idx].itemKind === 'potion') return false;
 
-    const [sold] = p.inventory.splice(idx, 1);
-    const gain = getItemSellGold(sold);
-    p.gold += gain;
+    const [recycled] = p.inventory.splice(idx, 1);
+    const matId: CraftingMaterialId =
+      recycled.rarity === 'relic' || recycled.rarity === 'legendary'
+        ? 'dragon_scale'
+        : recycled.rarity === 'epic'
+        ? 'gargoyle_shard'
+        : recycled.rarity === 'rare'
+        ? 'golem_core'
+        : recycled.level >= 25
+        ? 'cursed_bone'
+        : 'herb_medicinal';
+    const qty = recycled.rarity === 'relic' || recycled.rarity === 'legendary' ? 2 : 1;
+    p.materials[matId] = (p.materials[matId] ?? 0) + qty;
     this.pushEffect({
       kind: 'hit_text',
       x: p.x,
       y: p.y - 22,
-      text: `+${gain} Oro (${sold.name})`,
-      color: '#fbbf24',
-      life: 1.0,
-      maxLife: 1.0,
+      text: `+${qty} ${CRAFTING_MATERIALS[matId].name} (Reciclado)`,
+      color: '#34d399',
+      life: 1.05,
+      maxLife: 1.05,
+      dungeonId: p.activeDungeonId ?? undefined,
     });
     return true;
   }
@@ -2314,12 +2516,18 @@ export class RpgSimulation {
     if (p.inventory[idx].itemKind === 'potion') return false;
 
     const [dropped] = p.inventory.splice(idx, 1);
+    const lootId = nextId('loot');
+    this.manualDropGrace.set(lootId, {
+      playerId: p.id,
+      until: this.snapshot.time + 3.0,
+    });
     this.snapshot.groundLoot.push({
-      id: nextId('loot'),
-      x: clamp(p.x + p.facingX * 26, TILE_SIZE * 2, (MAP_WIDTH - 2) * TILE_SIZE),
-      y: clamp(p.y + p.facingY * 26, TILE_SIZE * 2, (MAP_HEIGHT - 2) * TILE_SIZE),
+      id: lootId,
+      x: clamp(p.x + p.facingX * 48, TILE_SIZE * 2, (MAP_WIDTH - 2) * TILE_SIZE),
+      y: clamp(p.y + p.facingY * 48, TILE_SIZE * 2, (MAP_HEIGHT - 2) * TILE_SIZE),
       item: dropped,
       life: 85,
+      dungeonId: p.activeDungeonId ?? undefined,
     });
     this.pushEffect({
       kind: 'hit_text',
@@ -2551,7 +2759,7 @@ export class RpgSimulation {
     const mode = this.snapshot.mode;
     this.snapshot = this.createInitialSnapshot(mode);
     this.respawnQueue = [];
-    this.crateRespawnQueue = [];
+    this.lastBossChestWarnAt.clear();
     this.herbRespawnQueue = [];
     this.spawnInitialDungeons();
     for (const p of existingPlayers) {
@@ -2600,21 +2808,56 @@ export class RpgSimulation {
     dungeonId?: string | null
   ): boolean {
     const { dng, map } = this.getMapForWorld(dungeonId);
-    const points = [
-      [wx - radius, wy - radius],
-      [wx + radius, wy - radius],
-      [wx - radius, wy + radius],
-      [wx + radius, wy + radius],
-    ];
-    for (const [px, py] of points) {
-      const tx = Math.floor(px / TILE_SIZE);
-      const ty = Math.floor(py / TILE_SIZE);
-      if (tx < 0 || ty < 0 || tx >= map.width || ty >= map.height) return true;
-      const tile = map.tiles[ty * map.width + tx];
-      if (isTileSolid(tile)) return true;
-      const key = dng ? `${dng.id}:${dng.floor}:${tx},${ty}` : `${tx},${ty}`;
-      if (tile === TILE_CRATE && !this.snapshot.brokenCrates.includes(key)) return true;
-      if (tile === TILE_CHEST && !this.snapshot.openedChests.includes(key)) return true;
+    const mw = map.width;
+    const mh = map.height;
+    const tiles = map.tiles;
+    const minTx = Math.floor((wx - radius) / TILE_SIZE);
+    const maxTx = Math.floor((wx + radius) / TILE_SIZE);
+    const minTy = Math.floor((wy - radius) / TILE_SIZE);
+    const maxTy = Math.floor((wy + radius) / TILE_SIZE);
+    if (minTx < 0 || minTy < 0 || maxTx >= mw || maxTy >= mh) return true;
+
+    for (let cy = 0; cy < 2; cy++) {
+      const ty = cy === 0 ? minTy : maxTy;
+      const rowOffset = ty * mw;
+      for (let cx = 0; cx < 2; cx++) {
+        const tx = cx === 0 ? minTx : maxTx;
+        const tile = tiles[rowOffset + tx];
+        if (isTileSolid(tile)) return true;
+        if (tile === TILE_CHEST) {
+          const key = dng ? `${dng.id}:${dng.floor}:${tx},${ty}` : `${tx},${ty}`;
+          if (!this.openedChestSet.has(key)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private canPlayerCrossBorder(p: PlayerEntity, nextX: number, nextY: number): boolean {
+    if (p.activeDungeonId) return true;
+    const curTx = Math.max(0, Math.min(MAP_WIDTH - 1, Math.floor(p.x / TILE_SIZE)));
+    const curTy = Math.max(0, Math.min(MAP_HEIGHT - 1, Math.floor(p.y / TILE_SIZE)));
+    const nextTx = Math.max(0, Math.min(MAP_WIDTH - 1, Math.floor(nextX / TILE_SIZE)));
+    const nextTy = Math.max(0, Math.min(MAP_HEIGHT - 1, Math.floor(nextY / TILE_SIZE)));
+    const curBiome = getDetailedBiomeAt(curTx, curTy);
+    const targetBiome = getDetailedBiomeAt(nextTx, nextTy);
+    if (curBiome === targetBiome) return true;
+    if (getRegionTierIndex(targetBiome) <= getRegionTierIndex(curBiome)) return true;
+    if (isRegionUnlockedForPlayer(p, targetBiome)) return true;
+
+    const lastWarn = this.lastBorderWarnAt.get(p.id) ?? -999;
+    if (this.snapshot.time - lastWarn >= 1.8) {
+      this.lastBorderWarnAt.set(p.id, this.snapshot.time);
+      const req = getRegionUnlockRequirement(targetBiome);
+      this.pushEffect({
+        kind: 'border_warning',
+        x: p.x,
+        y: p.y - 26,
+        text: `⚠️ Zona Peligrosa (${req.name}): Requiere Nv. ${req.requiredLevel}+ o derrotar al Jefe de ${req.prevBiomeName ?? 'la zona anterior'}`,
+        color: '#fca5a5',
+        life: 2.6,
+        maxLife: 2.6,
+      });
     }
     return false;
   }
@@ -2624,12 +2867,19 @@ export class RpgSimulation {
     dx: number,
     dy: number,
     radius = 12,
-    dungeonId?: string | null
+    dungeonId?: string | null,
+    blockingPlayer?: PlayerEntity
   ) {
-    if (!this.isSolidAtWorld(entity.x + dx, entity.y, radius, dungeonId)) {
+    if (
+      !this.isSolidAtWorld(entity.x + dx, entity.y, radius, dungeonId) &&
+      (!blockingPlayer || this.canPlayerCrossBorder(blockingPlayer, entity.x + dx, entity.y))
+    ) {
       entity.x += dx;
     }
-    if (!this.isSolidAtWorld(entity.x, entity.y + dy, radius, dungeonId)) {
+    if (
+      !this.isSolidAtWorld(entity.x, entity.y + dy, radius, dungeonId) &&
+      (!blockingPlayer || this.canPlayerCrossBorder(blockingPlayer, entity.x, entity.y + dy))
+    ) {
       entity.y += dy;
     }
   }
@@ -2670,6 +2920,19 @@ export class RpgSimulation {
         maxLife: 1.7,
         dungeonId: p.activeDungeonId ?? undefined,
       });
+      const newlyUnlocked = syncPlayerUnlockedRegions(p);
+      for (const anchor of newlyUnlocked) {
+        this.pushEffect({
+          kind: 'region_unlock',
+          x: p.x,
+          y: p.y - 38,
+          text: `¡Nueva Región Desbloqueada: ${anchor.name} (${anchor.levelRange})!`,
+          color: '#34d399',
+          life: 3.4,
+          maxLife: 3.4,
+          dungeonId: p.activeDungeonId ?? undefined,
+        });
+      }
     }
   }
 
@@ -2924,216 +3187,203 @@ export class RpgSimulation {
 
     if (enemy.hp <= 0) {
       this.enemyWeaknessHits.delete(enemy.id);
-      if (attacker) attacker.kills += 1;
+      if (attacker && !enemy.isSummoned) attacker.kills += 1;
 
-      const baseMult =
-        enemy.type === 'demon_king'
-          ? 14
-          : enemy.dungeonId && enemy.isBoss
-          ? 7.5
-          : enemy.isBoss
-          ? 5
-          : enemy.isNamedElite
-          ? 3.5
-          : enemy.type === 'wyvern'
-          ? 1.75
-          : enemy.type === 'gargoyle'
-          ? 1.45
-          : enemy.type === 'golem'
-          ? 1.7
-          : enemy.isSummoned
-          ? 0.4
-          : 1;
+      if (!enemy.isSummoned) {
+        const baseMult =
+          enemy.type === 'demon_king'
+            ? 14
+            : enemy.dungeonId && enemy.isBoss
+            ? 7.5
+            : enemy.isBoss
+            ? 5
+            : enemy.isNamedElite
+            ? 3.5
+            : enemy.type === 'wyvern'
+            ? 1.75
+            : enemy.type === 'gargoyle'
+            ? 1.45
+            : enemy.type === 'golem'
+            ? 1.7
+            : 1;
 
-      for (const pl of this.snapshot.players) {
-        if (
-          pl.respawnTimer <= 0 &&
-          (pl.activeDungeonId ?? null) === (enemy.dungeonId ?? null) &&
-          dist(pl.x, pl.y, enemy.x, enemy.y) < 700
-        ) {
-          const effectiveXpLv = enemy.level > pl.level + 10 ? pl.level + 10 : enemy.level;
-          const xpReward = Math.round(6.5 * Math.pow(Math.max(1, effectiveXpLv), 1.32) * baseMult);
-          this.grantXp(pl, xpReward);
-          for (const qp of pl.activeQuests) {
-            if (qp.completed) continue;
-            const qDef = getQuestById(qp.questId);
-            if (!qDef) continue;
-            const typeMatch =
-              qDef.targetEnemyType === 'any' || qDef.targetEnemyType === enemy.type;
-            if (qDef.kind !== 'gather' && typeMatch && enemy.level >= qDef.targetMinLevel) {
-              qp.progress = Math.min(qp.target, qp.progress + 1);
-              if (qp.progress >= qp.target) {
-                qp.completed = true;
-                this.pushEffect({
-                  kind: 'level_up',
-                  x: pl.x,
-                  y: pl.y - 24,
-                  text: `¡Misión Lista: ${qDef.name}!`,
-                  color: '#34d399',
-                  life: 1.8,
-                  maxLife: 1.8,
-                  dungeonId: pl.activeDungeonId ?? undefined,
-                });
+        for (const pl of this.snapshot.players) {
+          if (
+            pl.respawnTimer <= 0 &&
+            (pl.activeDungeonId ?? null) === (enemy.dungeonId ?? null) &&
+            dist(pl.x, pl.y, enemy.x, enemy.y) < 700
+          ) {
+            const effectiveXpLv = enemy.level > pl.level + 10 ? pl.level + 10 : enemy.level;
+            const xpReward = Math.round(6.5 * Math.pow(Math.max(1, effectiveXpLv), 1.32) * baseMult);
+            this.grantXp(pl, xpReward);
+            for (const qp of pl.activeQuests) {
+              if (qp.completed) continue;
+              const qDef = getQuestById(qp.questId);
+              if (!qDef) continue;
+              const typeMatch =
+                qDef.targetEnemyType === 'any' || qDef.targetEnemyType === enemy.type;
+              if (qDef.kind !== 'gather' && typeMatch && enemy.level >= qDef.targetMinLevel) {
+                qp.progress = Math.min(qp.target, qp.progress + 1);
+                if (qp.progress >= qp.target) {
+                  qp.completed = true;
+                  this.pushEffect({
+                    kind: 'level_up',
+                    x: pl.x,
+                    y: pl.y - 24,
+                    text: `¡Misión Lista: ${qDef.name}!`,
+                    color: '#34d399',
+                    life: 1.8,
+                    maxLife: 1.8,
+                    dungeonId: pl.activeDungeonId ?? undefined,
+                  });
+                }
               }
             }
           }
         }
+
+        // Monsters NEVER drop gold (exclusive Chest & Quest gold economy); summoned enemies drop 0 loot & 0 EXP
+        const matTable: Record<EnemyType, { primary: CraftingMaterialId; chance: number; secondary?: CraftingMaterialId; secChance?: number }> = {
+          slime: { primary: 'herb_mana', chance: 0.36, secondary: 'herb_medicinal', secChance: 0.22 },
+          mimic: { primary: 'golem_core', chance: 0.55, secondary: 'goblin_claw', secChance: 0.3 },
+          wolf: { primary: 'wolf_fang', chance: 0.45, secondary: 'wolf_pelt', secChance: 0.2 },
+          fenrir: { primary: 'wolf_pelt', chance: 0.6, secondary: 'wolf_fang', secChance: 0.35 },
+          tiger: { primary: 'wolf_fang', chance: 0.52, secondary: 'wolf_pelt', secChance: 0.32 },
+          boar: { primary: 'wolf_pelt', chance: 0.46, secondary: 'wolf_fang', secChance: 0.25 },
+          spider: { primary: 'goblin_claw', chance: 0.44, secondary: 'herb_vigor', secChance: 0.18 },
+          scorpion: { primary: 'goblin_claw', chance: 0.5, secondary: 'gargoyle_shard', secChance: 0.22 },
+          wasp: { primary: 'raven_feather', chance: 0.44, secondary: 'herb_mana', secChance: 0.2 },
+          goblin: { primary: 'goblin_claw', chance: 0.42 },
+          kobold: { primary: 'goblin_claw', chance: 0.44 },
+          orc: { primary: 'goblin_claw', chance: 0.55, secondary: 'wolf_pelt', secChance: 0.28 },
+          lizardman: { primary: 'dragon_scale', chance: 0.42, secondary: 'goblin_claw', secChance: 0.24 },
+          archer: { primary: 'cursed_bone', chance: 0.42 },
+          skeleton: { primary: 'cursed_bone', chance: 0.45 },
+          lich: { primary: 'necromancer_dust', chance: 0.7, secondary: 'cursed_bone', secChance: 0.45 },
+          dark_knight: { primary: 'cursed_bone', chance: 0.58, secondary: 'warden_horn', secChance: 0.25 },
+          wraith: { primary: 'necromancer_dust', chance: 0.52, secondary: 'cursed_bone', secChance: 0.28 },
+          necromancer: { primary: 'necromancer_dust', chance: 0.52 },
+          golem: { primary: 'golem_core', chance: 0.5 },
+          elemental: { primary: 'golem_core', chance: 0.54, secondary: 'necromancer_dust', secChance: 0.26 },
+          treant: { primary: 'golem_core', chance: 0.52, secondary: 'herb_medicinal', secChance: 0.35 },
+          raven: { primary: 'raven_feather', chance: 0.45 },
+          gargoyle: { primary: 'gargoyle_shard', chance: 0.5 },
+          wyvern: { primary: 'dragon_scale', chance: 0.48, secondary: 'raven_feather', secChance: 0.24 },
+          dragon: { primary: 'dragon_scale', chance: 0.9, secondary: 'gargoyle_shard', secChance: 0.55 },
+          chimera: { primary: 'dragon_scale', chance: 0.65, secondary: 'warden_horn', secChance: 0.35 },
+          demon: { primary: 'warden_horn', chance: 0.6, secondary: 'gargoyle_shard', secChance: 0.35 },
+          warden: { primary: 'warden_horn', chance: 0.9 },
+          demon_king: { primary: 'demon_heart', chance: 1.0, secondary: 'warden_horn', secChance: 0.9 },
+        };
+        const matRule = matTable[enemy.type];
+        if (matRule && Math.random() < matRule.chance) {
+          const qty = enemy.isBoss || enemy.isNamedElite ? 2 : 1;
+          this.snapshot.groundLoot.push({
+            id: nextId('loot'),
+            x: enemy.x + 6,
+            y: enemy.y - 8,
+            materialId: matRule.primary,
+            materialCount: qty,
+            life: 65,
+            dungeonId: enemy.dungeonId,
+          });
+        }
+        if (matRule?.secondary && matRule.secChance && Math.random() < matRule.secChance) {
+          this.snapshot.groundLoot.push({
+            id: nextId('loot'),
+            x: enemy.x - 8,
+            y: enemy.y + 8,
+            materialId: matRule.secondary,
+            materialCount: enemy.isBoss ? 2 : 1,
+            life: 65,
+            dungeonId: enemy.dungeonId,
+          });
+        }
+
+        if (enemy.isBoss || enemy.isNamedElite || (enemy.level >= 25 && Math.random() < 0.14)) {
+          const etherAmt =
+            enemy.type === 'demon_king' ? 60 : enemy.isBoss ? 12 : enemy.isNamedElite ? 3 : 1;
+          this.snapshot.groundLoot.push({
+            id: nextId('loot'),
+            x: enemy.x,
+            y: enemy.y - 10,
+            etherCoins: etherAmt,
+            life: 60,
+            dungeonId: enemy.dungeonId,
+          });
+        }
+
+        if (enemy.isBoss || enemy.isNamedElite) {
+          const book = pickSkillBookForDrop(
+            enemy.level,
+            attacker?.classId,
+            attacker?.learnedSkills
+          );
+          this.snapshot.groundLoot.push({
+            id: nextId('loot'),
+            x: enemy.x - 16,
+            y: enemy.y + 10,
+            skillBookId: book.id,
+            life: 70,
+            dungeonId: enemy.dungeonId,
+          });
+        }
+
+        const dropRoll = Math.random();
+        const equipDropChance =
+          enemy.isBoss || enemy.isNamedElite
+            ? 0.65
+            : enemy.dungeonId
+            ? 0.3
+            : 0.25;
+        if (dropRoll < equipDropChance) {
+          const isDngBoss = Boolean(enemy.dungeonId && enemy.isBoss);
+          const dropLevel = Math.max(
+            1,
+            enemy.level + Math.floor(Math.random() * 7) - 3
+          );
+          const rarity =
+            enemy.type === 'demon_king'
+              ? 'relic'
+              : rollMobDropRarity(dropLevel, enemy.isBoss || Boolean(enemy.isNamedElite), isDngBoss);
+          const dropClass =
+            attacker && Math.random() < 0.72 ? attacker.classId : undefined;
+          const item = generateProceduralItem(dropLevel, rarity, {
+            classRestriction: dropClass,
+            enchantChance: enemy.isBoss || enemy.isNamedElite ? 0.72 : enemy.dungeonId ? 0.35 : 0.2,
+          });
+          this.snapshot.groundLoot.push({
+            id: nextId('loot'),
+            x: enemy.x + 12,
+            y: enemy.y + 4,
+            item,
+            life: 75,
+            dungeonId: enemy.dungeonId,
+          });
+        } else if (Math.random() < (enemy.isBoss || enemy.isNamedElite ? 0.22 : 0.08)) {
+          this.snapshot.groundLoot.push({
+            id: nextId('loot'),
+            x: enemy.x + 8,
+            y: enemy.y,
+            potionKind: 'escape',
+            life: 55,
+            dungeonId: enemy.dungeonId,
+          });
+        } else if (Math.random() < 0.1) {
+          const potKinds: PotionKind[] = ['hp', 'mp', 'energy'];
+          const pKind = potKinds[Math.floor(Math.random() * potKinds.length)];
+          this.snapshot.groundLoot.push({
+            id: nextId('loot'),
+            x: enemy.x + 8,
+            y: enemy.y,
+            potionKind: pKind,
+            life: 45,
+            dungeonId: enemy.dungeonId,
+          });
+        }
       }
 
-      const goldAmount = Math.round(
-        ((enemy.isBoss ? 120 : enemy.isNamedElite ? 32 : enemy.isSummoned ? 4 : 10) * Math.pow(enemy.level, 0.78) +
-          Math.random() * 10)
-      );
-      this.snapshot.groundLoot.push({
-        id: nextId('loot'),
-        x: enemy.x - 10,
-        y: enemy.y,
-        gold: goldAmount,
-        life: 55,
-        dungeonId: enemy.dungeonId,
-      });
-
-      const matTable: Record<EnemyType, { primary: CraftingMaterialId; chance: number; secondary?: CraftingMaterialId; secChance?: number }> = {
-        slime: { primary: 'herb_mana', chance: 0.36, secondary: 'herb_medicinal', secChance: 0.22 },
-        mimic: { primary: 'golem_core', chance: 0.55, secondary: 'goblin_claw', secChance: 0.3 },
-        wolf: { primary: 'wolf_fang', chance: 0.45, secondary: 'wolf_pelt', secChance: 0.2 },
-        fenrir: { primary: 'wolf_pelt', chance: 0.6, secondary: 'wolf_fang', secChance: 0.35 },
-        tiger: { primary: 'wolf_fang', chance: 0.52, secondary: 'wolf_pelt', secChance: 0.32 },
-        boar: { primary: 'wolf_pelt', chance: 0.46, secondary: 'wolf_fang', secChance: 0.25 },
-        spider: { primary: 'goblin_claw', chance: 0.44, secondary: 'herb_vigor', secChance: 0.18 },
-        scorpion: { primary: 'goblin_claw', chance: 0.5, secondary: 'gargoyle_shard', secChance: 0.22 },
-        wasp: { primary: 'raven_feather', chance: 0.44, secondary: 'herb_mana', secChance: 0.2 },
-        goblin: { primary: 'goblin_claw', chance: 0.42 },
-        kobold: { primary: 'goblin_claw', chance: 0.44 },
-        orc: { primary: 'goblin_claw', chance: 0.55, secondary: 'wolf_pelt', secChance: 0.28 },
-        lizardman: { primary: 'dragon_scale', chance: 0.42, secondary: 'goblin_claw', secChance: 0.24 },
-        archer: { primary: 'cursed_bone', chance: 0.42 },
-        skeleton: { primary: 'cursed_bone', chance: 0.45 },
-        lich: { primary: 'necromancer_dust', chance: 0.7, secondary: 'cursed_bone', secChance: 0.45 },
-        dark_knight: { primary: 'cursed_bone', chance: 0.58, secondary: 'warden_horn', secChance: 0.25 },
-        wraith: { primary: 'necromancer_dust', chance: 0.52, secondary: 'cursed_bone', secChance: 0.28 },
-        necromancer: { primary: 'necromancer_dust', chance: 0.52 },
-        golem: { primary: 'golem_core', chance: 0.5 },
-        elemental: { primary: 'golem_core', chance: 0.54, secondary: 'necromancer_dust', secChance: 0.26 },
-        treant: { primary: 'golem_core', chance: 0.52, secondary: 'herb_medicinal', secChance: 0.35 },
-        raven: { primary: 'raven_feather', chance: 0.45 },
-        gargoyle: { primary: 'gargoyle_shard', chance: 0.5 },
-        wyvern: { primary: 'dragon_scale', chance: 0.48, secondary: 'raven_feather', secChance: 0.24 },
-        dragon: { primary: 'dragon_scale', chance: 0.9, secondary: 'gargoyle_shard', secChance: 0.55 },
-        chimera: { primary: 'dragon_scale', chance: 0.65, secondary: 'warden_horn', secChance: 0.35 },
-        demon: { primary: 'warden_horn', chance: 0.6, secondary: 'gargoyle_shard', secChance: 0.35 },
-        warden: { primary: 'warden_horn', chance: 0.9 },
-        demon_king: { primary: 'demon_heart', chance: 1.0, secondary: 'warden_horn', secChance: 0.9 },
-      };
-      const matRule = matTable[enemy.type];
-      if (!enemy.isSummoned && matRule && Math.random() < matRule.chance) {
-        const qty = enemy.isBoss || enemy.isNamedElite ? 2 : 1;
-        this.snapshot.groundLoot.push({
-          id: nextId('loot'),
-          x: enemy.x + 6,
-          y: enemy.y - 8,
-          materialId: matRule.primary,
-          materialCount: qty,
-          life: 65,
-          dungeonId: enemy.dungeonId,
-        });
-      }
-      if (!enemy.isSummoned && matRule?.secondary && matRule.secChance && Math.random() < matRule.secChance) {
-        this.snapshot.groundLoot.push({
-          id: nextId('loot'),
-          x: enemy.x - 8,
-          y: enemy.y + 8,
-          materialId: matRule.secondary,
-          materialCount: enemy.isBoss ? 2 : 1,
-          life: 65,
-          dungeonId: enemy.dungeonId,
-        });
-      }
-
-      if (!enemy.isSummoned && (enemy.isBoss || enemy.isNamedElite || (enemy.level >= 25 && Math.random() < 0.14))) {
-        const etherAmt =
-          enemy.type === 'demon_king' ? 60 : enemy.isBoss ? 12 : enemy.isNamedElite ? 3 : 1;
-        this.snapshot.groundLoot.push({
-          id: nextId('loot'),
-          x: enemy.x,
-          y: enemy.y - 10,
-          etherCoins: etherAmt,
-          life: 60,
-          dungeonId: enemy.dungeonId,
-        });
-      }
-
-      if (!enemy.isSummoned && (enemy.isBoss || enemy.isNamedElite)) {
-        const book = pickSkillBookForDrop(
-          enemy.level,
-          attacker?.classId,
-          attacker?.learnedSkills
-        );
-        this.snapshot.groundLoot.push({
-          id: nextId('loot'),
-          x: enemy.x - 16,
-          y: enemy.y + 10,
-          skillBookId: book.id,
-          life: 70,
-          dungeonId: enemy.dungeonId,
-        });
-      }
-
-      const dropRoll = Math.random();
-      const equipDropChance = enemy.isSummoned
-        ? 0.03
-        : enemy.isBoss || enemy.isNamedElite
-        ? 0.65
-        : enemy.dungeonId
-        ? 0.3
-        : 0.25;
-      if (dropRoll < equipDropChance) {
-        const isDngBoss = Boolean(enemy.dungeonId && enemy.isBoss);
-        const dropLevel = Math.max(
-          1,
-          enemy.level + Math.floor(Math.random() * 7) - 3
-        );
-        const rarity =
-          enemy.type === 'demon_king'
-            ? 'relic'
-            : rollMobDropRarity(dropLevel, enemy.isBoss || Boolean(enemy.isNamedElite), isDngBoss);
-        const dropClass =
-          attacker && Math.random() < 0.72 ? attacker.classId : undefined;
-        const item = generateProceduralItem(dropLevel, rarity, {
-          classRestriction: dropClass,
-          enchantChance: enemy.isBoss || enemy.isNamedElite ? 0.72 : enemy.dungeonId ? 0.35 : 0.2,
-        });
-        this.snapshot.groundLoot.push({
-          id: nextId('loot'),
-          x: enemy.x + 12,
-          y: enemy.y + 4,
-          item,
-          life: 75,
-          dungeonId: enemy.dungeonId,
-        });
-      } else if (!enemy.isSummoned && Math.random() < (enemy.isBoss || enemy.isNamedElite ? 0.22 : 0.08)) {
-        this.snapshot.groundLoot.push({
-          id: nextId('loot'),
-          x: enemy.x + 8,
-          y: enemy.y,
-          potionKind: 'escape',
-          life: 55,
-          dungeonId: enemy.dungeonId,
-        });
-      } else if (!enemy.isSummoned && Math.random() < 0.1) {
-        const potKinds: PotionKind[] = ['hp', 'mp', 'energy'];
-        const pKind = potKinds[Math.floor(Math.random() * potKinds.length)];
-        this.snapshot.groundLoot.push({
-          id: nextId('loot'),
-          x: enemy.x + 8,
-          y: enemy.y,
-          potionKind: pKind,
-          life: 45,
-          dungeonId: enemy.dungeonId,
-        });
-      }
-
-      // Multi-floor isolated Dungeon progression & final boss teleport outside
+      // Multi-floor isolated Dungeon progression & Boss Chest unlock on final floor
       if (enemy.dungeonId && !enemy.isSummoned) {
         const dng = this.snapshot.dungeons.find((d) => d.id === enemy.dungeonId);
         if (dng) {
@@ -3153,88 +3403,71 @@ export class RpgSimulation {
               dungeonId: dng.id,
             });
           } else if (dng.remainingMobs <= 0) {
-            const exitX = dng.tx * TILE_SIZE + TILE_SIZE / 2;
-            const exitY = dng.ty * TILE_SIZE + TILE_SIZE / 2;
-
-            // Relocate dropped loot & death bags from inside the cleared dungeon outside to the entrance
-            for (const gl of this.snapshot.groundLoot) {
-              if (gl.dungeonId === dng.id) {
-                delete gl.dungeonId;
-                gl.x = exitX + (Math.random() - 0.5) * 32;
-                gl.y = exitY + (Math.random() - 0.5) * 32;
-              }
-            }
-            for (const bag of this.snapshot.deathBags) {
-              if (bag.dungeonId === dng.id) {
-                delete bag.dungeonId;
-                bag.x = exitX + (Math.random() - 0.5) * 28;
-                bag.y = exitY + (Math.random() - 0.5) * 28;
-              }
-            }
-
-            const bonusXp = Math.round(140 * Math.pow(dng.level + dng.maxFloors * 2, 1.22));
-            for (const pl of this.snapshot.players) {
-              if (pl.activeDungeonId === dng.id) {
-                pl.x = pl.returnX ?? exitX;
-                pl.y = pl.returnY ?? exitY;
-                pl.z = 0;
-                pl.vz = 0;
-                pl.activeDungeonId = null;
-                pl.pendingCast = null;
-                pl.activeChannel = null;
-                if (pl.respawnTimer <= 0) {
-                  this.grantXp(pl, bonusXp);
-                }
-              }
-            }
-
-            this.snapshot.dungeons = this.snapshot.dungeons.filter((d) => d.id !== dng.id);
-            const leftInZone = this.snapshot.dungeons.filter((d) => d.zoneId === dng.zoneId).length;
-            this.dungeonZoneTimers[dng.zoneId] = leftInZone === 0 ? 18 : 48;
-
-            const r1 = rollMobDropRarity(dng.level + dng.maxFloors * 3, true, true);
-            const r2 = rollMobDropRarity(dng.level + dng.maxFloors * 3, true, true);
-            const reward1 = generateProceduralItem(dng.level + dng.maxFloors * 3, r1, {
-              classRestriction: attacker?.classId,
-              enchantChance: 0.78,
+            dng.bossAlive = false;
+            dng.bossChestUnlocked = true;
+            dng.portalOpen = true;
+            const bcx = (dng.bossChestTx ?? dng.nextPortalTx ?? Math.floor(enemy.x / TILE_SIZE)) * TILE_SIZE + TILE_SIZE / 2;
+            const bcy = (dng.bossChestTy ?? dng.nextPortalTy ?? Math.floor(enemy.y / TILE_SIZE)) * TILE_SIZE + TILE_SIZE / 2;
+            this.pushEffect({
+              kind: 'nova',
+              x: bcx,
+              y: bcy,
+              radius: 95,
+              color: '#fbbf24',
+              life: 0.9,
+              maxLife: 0.9,
+              dungeonId: dng.id,
             });
-            const reward2 = generateProceduralItem(dng.level + dng.maxFloors * 2, r2, {
-              enchantChance: 0.65,
-            });
-            this.snapshot.groundLoot.push(
-              {
-                id: nextId('loot'),
-                x: exitX - 18,
-                y: exitY + 14,
-                item: reward1,
-                life: 85,
-              },
-              {
-                id: nextId('loot'),
-                x: exitX + 18,
-                y: exitY - 12,
-                item: reward2,
-                etherCoins: Math.max(4, Math.round(dng.level / 40) + 3),
-                gold: Math.round(160 * Math.pow(dng.level, 0.82)),
-                life: 85,
-              }
-            );
             this.pushEffect({
               kind: 'level_up',
-              x: exitX,
-              y: exitY - 30,
-              text: `¡MAZMORRA COMPLETADA: ${dng.name}!`,
-              color: dng.color,
-              life: 2.8,
-              maxLife: 2.8,
+              x: bcx,
+              y: bcy - 34,
+              text: `¡COFRE DEL JEFE DESBLOQUEADO! Recógelo antes de salir [G]`,
+              color: '#fbbf24',
+              life: 3.2,
+              maxLife: 3.2,
+              dungeonId: dng.id,
             });
           }
         }
       } else if (enemy.spawnIndex >= 0 && !enemy.isSummoned) {
-        this.respawnQueue.push({
-          spawnIndex: enemy.spawnIndex,
-          timer: 600,
-        });
+        if (this.isFixedWorldBossSpawn(enemy.type)) {
+          this.respawnQueue.push({
+            spawnIndex: enemy.spawnIndex,
+            timer: 600,
+          });
+        } else {
+          this.wildRespawnBlockedUntil.set(enemy.spawnIndex, this.snapshot.time + 600);
+        }
+      }
+
+      if (!enemy.isSummoned && enemy.isBoss) {
+        const dngForBoss = enemy.dungeonId
+          ? this.snapshot.dungeons.find((d) => d.id === enemy.dungeonId)
+          : undefined;
+        const bossBiome = dngForBoss
+          ? getBiomeForDungeonZone(dngForBoss.zoneId, dngForBoss.level)
+          : getDetailedBiomeAt(
+              Math.max(0, Math.min(MAP_WIDTH - 1, Math.floor(enemy.x / TILE_SIZE))),
+              Math.max(0, Math.min(MAP_HEIGHT - 1, Math.floor(enemy.y / TILE_SIZE)))
+            );
+        for (const pl of this.snapshot.players) {
+          if (pl.respawnTimer <= 0 && (pl.activeDungeonId ?? null) === (enemy.dungeonId ?? null)) {
+            const unlockedAnchor = unlockNextRegionAfterBoss(pl, bossBiome);
+            if (unlockedAnchor) {
+              this.pushEffect({
+                kind: 'region_unlock',
+                x: pl.x,
+                y: pl.y - 36,
+                text: `¡Nueva Región Desbloqueada: ${unlockedAnchor.name} (${unlockedAnchor.levelRange})!`,
+                color: '#34d399',
+                life: 3.6,
+                maxLife: 3.6,
+                dungeonId: pl.activeDungeonId ?? undefined,
+              });
+            }
+          }
+        }
       }
 
       if (enemy.type === 'demon_king') {
@@ -3459,93 +3692,6 @@ export class RpgSimulation {
     }
   }
 
-  private checkCrateBreak(wx: number, wy: number, radius: number, dungeonId?: string | null) {
-    const { dng, map } = this.getMapForWorld(dungeonId);
-    const minTx = Math.floor((wx - radius) / TILE_SIZE);
-    const maxTx = Math.floor((wx + radius) / TILE_SIZE);
-    const minTy = Math.floor((wy - radius) / TILE_SIZE);
-    const maxTy = Math.floor((wy + radius) / TILE_SIZE);
-
-    for (let ty = minTy; ty <= maxTy; ty++) {
-      for (let tx = minTx; tx <= maxTx; tx++) {
-        if (tx < 0 || ty < 0 || tx >= map.width || ty >= map.height) continue;
-        const tile = map.tiles[ty * map.width + tx];
-        const key = dng ? `${dng.id}:${dng.floor}:${tx},${ty}` : `${tx},${ty}`;
-        if (tile === TILE_CRATE && !this.snapshot.brokenCrates.includes(key)) {
-          this.snapshot.brokenCrates.push(key);
-          if (!dng) {
-            this.crateRespawnQueue.push({ key, timer: 75 });
-          }
-          const cx = tx * TILE_SIZE + TILE_SIZE / 2;
-          const cy = ty * TILE_SIZE + TILE_SIZE / 2;
-          const zoneLv = dng ? dng.level + dng.floor * 2 : getZoneSuggestedLevel(tx, ty);
-          const goldAmt = Math.round((16 + zoneLv * 1.45) * (0.85 + Math.random() * 0.4));
-          const hasAureo = zoneLv >= 25 && Math.random() < 0.16;
-
-          this.pushEffect({
-            kind: 'nova',
-            x: cx,
-            y: cy,
-            radius: 24,
-            color: zoneLv >= 220 ? '#38bdf8' : '#d97706',
-            life: 0.3,
-            maxLife: 0.3,
-            dungeonId: dng?.id,
-          });
-
-          if (this.snapshot.groundLoot.length > 220) {
-            this.snapshot.groundLoot.splice(0, this.snapshot.groundLoot.length - 200);
-          }
-
-          const potKinds: PotionKind[] = ['hp', 'mp', 'energy'];
-          const potKind = Math.random() < 0.22 ? potKinds[Math.floor(Math.random() * potKinds.length)] : undefined;
-          this.snapshot.groundLoot.push({
-            id: nextId('loot'),
-            x: cx,
-            y: cy,
-            potionKind: potKind,
-            gold: goldAmt,
-            etherCoins: hasAureo ? Math.max(1, Math.round(zoneLv / 240)) : undefined,
-            life: 65,
-            dungeonId: dng?.id,
-          });
-
-          if (Math.random() < 0.16) {
-            const crateHerbs: CraftingMaterialId[] = ['herb_medicinal', 'herb_mana', 'herb_vigor'];
-            this.snapshot.groundLoot.push({
-              id: nextId('loot'),
-              x: cx + (Math.random() - 0.5) * 14,
-              y: cy + (Math.random() - 0.5) * 14,
-              materialId: crateHerbs[Math.floor(Math.random() * crateHerbs.length)],
-              materialCount: 1,
-              life: 65,
-              dungeonId: dng?.id,
-            });
-          }
-
-          if (Math.random() < 0.16) {
-            const rarity = rollMobDropRarity(
-              zoneLv,
-              zoneLv >= 90 && Math.random() < 0.2,
-              zoneLv >= 450 && Math.random() < 0.06
-            );
-            const dropItem = generateProceduralItem(zoneLv, rarity, {
-              enchantChance: Math.min(0.75, 0.2 + zoneLv / 950),
-            });
-            this.snapshot.groundLoot.push({
-              id: nextId('loot'),
-              x: cx + (Math.random() < 0.5 ? -18 : 18) + (Math.random() - 0.5) * 8,
-              y: cy + (Math.random() < 0.5 ? -18 : 18) + (Math.random() - 0.5) * 8,
-              item: dropItem,
-              life: 90,
-              dungeonId: dng?.id,
-            });
-          }
-        }
-      }
-    }
-  }
-
   public step(dt: number): void {
     const safeDt = Math.min(dt, 0.08);
     this.snapshot.tick += 1;
@@ -3554,25 +3700,6 @@ export class RpgSimulation {
     for (const k of Object.keys(this.snapshot.shrineCooldowns)) {
       if (this.snapshot.shrineCooldowns[k] > 0) {
         this.snapshot.shrineCooldowns[k] = Math.max(0, this.snapshot.shrineCooldowns[k] - safeDt);
-      }
-    }
-
-    if (this.crateRespawnQueue.length > 0) {
-      const pendingCrates: { key: string; timer: number }[] = [];
-      let rebuiltCrates = false;
-      const toRestore = new Set<string>();
-      for (const job of this.crateRespawnQueue) {
-        job.timer -= safeDt;
-        if (job.timer <= 0) {
-          toRestore.add(job.key);
-          rebuiltCrates = true;
-        } else {
-          pendingCrates.push(job);
-        }
-      }
-      this.crateRespawnQueue = pendingCrates;
-      if (rebuiltCrates) {
-        this.snapshot.brokenCrates = this.snapshot.brokenCrates.filter((k) => !toRestore.has(k));
       }
     }
 
@@ -3612,41 +3739,89 @@ export class RpgSimulation {
       this.updatePlayer(p, safeDt);
     }
 
+    this.wildSpawnSyncTimer -= safeDt;
+    if (this.wildSpawnSyncTimer <= 0) {
+      this.wildSpawnSyncTimer = 0.45;
+      this.syncWildEnemySpawns(false);
+    }
+
     this.updateDungeons(safeDt);
     this.updateZones(safeDt);
 
-    for (const e of this.snapshot.enemies) {
-      // Proximity optimization: only simulate enemies in same world within ~780px of an alive player
-      let activeNearby = false;
-      for (const p of this.snapshot.players) {
-        if (
-          p.respawnTimer <= 0 &&
-          (p.activeDungeonId ?? null) === (e.dungeonId ?? null) &&
-          dist(e.x, e.y, p.x, p.y) < 780
-        ) {
-          activeNearby = true;
-          break;
-        }
-      }
-      if (activeNearby || e.statuses.length > 0 || e.hitFlash > 0) {
-        this.updateEnemy(e, safeDt);
+    // Precompute per-tick player derived stats & Safe City flags once for all enemies
+    this.playerDerivedCache.clear();
+    this.playerInTownCache.clear();
+    for (let i = 0; i < this.snapshot.players.length; i++) {
+      const p = this.snapshot.players[i];
+      if (p.respawnTimer <= 0) {
+        this.playerDerivedCache.set(p.id, getDerivedStats(p));
+        this.playerInTownCache.set(
+          p.id,
+          !p.activeDungeonId && isInTown(Math.floor(p.x / TILE_SIZE), Math.floor(p.y / TILE_SIZE))
+        );
       }
     }
-    this.snapshot.enemies = this.snapshot.enemies.filter(
-      (e) => e.hp > 0 && (!e.dungeonId || this.snapshot.dungeons.some((d) => d.id === e.dungeonId))
-    );
+
+    const hibernateDistSq = ENTITY_HIBERNATE_RADIUS_SIM * ENTITY_HIBERNATE_RADIUS_SIM;
+    const activeDistSq = 1200 * 1200;
+    let hasDeadEnemy = false;
+    const enemies = this.snapshot.enemies;
+    const players = this.snapshot.players;
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (e.hp <= 0) {
+        hasDeadEnemy = true;
+        continue;
+      }
+      // Hibernate AI cleanly when all same-world players are beyond 100 world units (2400 sim px)
+      let minDistSq = Infinity;
+      const eDungeon = e.dungeonId ?? null;
+      for (let j = 0; j < players.length; j++) {
+        const p = players[j];
+        if (p.respawnTimer <= 0 && (p.activeDungeonId ?? null) === eDungeon) {
+          const dx = e.x - p.x;
+          const dy = e.y - p.y;
+          const pdSq = dx * dx + dy * dy;
+          if (pdSq < minDistSq) minDistSq = pdSq;
+        }
+      }
+      if (minDistSq > hibernateDistSq) continue;
+      if (minDistSq < activeDistSq || e.statuses.length > 0 || e.hitFlash > 0 || (e.isBoss && e.hp < e.maxHp)) {
+        this.updateEnemy(e, safeDt);
+      }
+      if (e.hp <= 0 || (e.dungeonId && !this.snapshot.dungeons.some((d) => d.id === e.dungeonId))) {
+        hasDeadEnemy = true;
+      }
+    }
+    if (hasDeadEnemy) {
+      this.snapshot.enemies = enemies.filter(
+        (e) => e.hp > 0 && (!e.dungeonId || this.snapshot.dungeons.some((d) => d.id === e.dungeonId))
+      );
+    }
 
     this.updateProjectiles(safeDt);
 
-    for (const l of this.snapshot.groundLoot) {
+    let hasExpiredLoot = false;
+    const groundLoot = this.snapshot.groundLoot;
+    for (let i = 0; i < groundLoot.length; i++) {
+      const l = groundLoot[i];
       l.life -= safeDt;
+      if (l.life <= 0) hasExpiredLoot = true;
     }
-    this.snapshot.groundLoot = this.snapshot.groundLoot.filter((l) => l.life > 0);
+    if (hasExpiredLoot) {
+      this.snapshot.groundLoot = groundLoot.filter((l) => l.life > 0);
+    }
 
-    for (const fx of this.snapshot.effects) {
+    let hasExpiredFx = false;
+    const effects = this.snapshot.effects;
+    for (let i = 0; i < effects.length; i++) {
+      const fx = effects[i];
       fx.life -= safeDt;
+      if (fx.life <= 0) hasExpiredFx = true;
     }
-    this.snapshot.effects = this.snapshot.effects.filter((fx) => fx.life > 0);
+    if (hasExpiredFx) {
+      this.snapshot.effects = effects.filter((fx) => fx.life > 0);
+    }
   }
 
   private updateZones(dt: number) {
@@ -3960,7 +4135,7 @@ export class RpgSimulation {
       p.vx = nx * d.moveSpeed * moveMult;
       p.vy = ny * d.moveSpeed * moveMult;
       p.animTimer += dt * 8 * moveMult;
-      this.moveWithCollision(p, p.vx * dt, p.vy * dt, 12, p.activeDungeonId);
+      this.moveWithCollision(p, p.vx * dt, p.vy * dt, 12, p.activeDungeonId, p);
     } else {
       p.vx = 0;
       p.vy = 0;
@@ -3985,13 +4160,42 @@ export class RpgSimulation {
       }
     }
 
-    this.handleWorldInteractions(p, inp.interact);
+    this.handleWorldInteractions(p, inp.interact, dt);
     if (!p.pendingCast && !p.activeChannel && !p.isBlocking) {
       this.handleBasicAttack(p, inp, d);
     }
   }
 
-  private handleWorldInteractions(p: PlayerEntity, pressedInteract: boolean) {
+  private canCollectEquipmentDrop(p: PlayerEntity, item: Item): boolean {
+    const cur = p.equipment[item.slot];
+    const classMatches =
+      !item.classRestriction ||
+      item.classRestriction === 'all' ||
+      item.classRestriction === p.classId;
+    const levelMatches = p.level >= (item.requiredLevel ?? item.level);
+    if (!cur && classMatches && levelMatches) return true;
+    ensureInventoryGridLayout(p);
+    const dims = getItemGridDimensions(item);
+    return Boolean(findFreeGridCell(p.inventory, dims.w, dims.h));
+  }
+
+  private notifyBagFullThrottled(p: PlayerEntity): void {
+    const lastWarn = this.lastBagFullWarnAt.get(p.id) ?? -99;
+    if (this.snapshot.time - lastWarn < 4.0) return;
+    this.lastBagFullWarnAt.set(p.id, this.snapshot.time);
+    this.pushEffect({
+      kind: 'hit_text',
+      x: p.x,
+      y: p.y - 24,
+      text: 'Mochila llena',
+      color: '#f87171',
+      life: 1.5,
+      maxLife: 1.5,
+      dungeonId: p.activeDungeonId ?? undefined,
+    });
+  }
+
+  private handleWorldInteractions(p: PlayerEntity, pressedInteract: boolean, dt: number) {
     const ptx = Math.floor(p.x / TILE_SIZE);
     const pty = Math.floor(p.y / TILE_SIZE);
     const hereKey = `${ptx},${pty}`;
@@ -4008,29 +4212,117 @@ export class RpgSimulation {
         const layout = generateDungeonLayout(dng.seed ?? 1, dng.zoneId, dng.floor, dng.maxFloors);
         for (const key of layout.chestKeys) {
           const fullKey = `${dng.id}:${dng.floor}:${key}`;
-          if (this.snapshot.openedChests.includes(fullKey)) continue;
+          if (this.openedChestSet.has(fullKey)) continue;
           const [cx, cy] = key.split(',').map(Number);
           const wx = cx * TILE_SIZE + TILE_SIZE / 2;
           const wy = cy * TILE_SIZE + TILE_SIZE / 2;
           if (dist(p.x, p.y, wx, wy) < 52) {
-            this.snapshot.openedChests.push(fullKey);
+            this.markChestOpened(fullKey);
             const zoneLv = Math.max(3, dng.level + dng.floor * 2);
             const chestRarity = rollMobDropRarity(zoneLv, true, zoneLv >= 1000);
             const item = generateProceduralItem(zoneLv, chestRarity, {
               classRestriction: p.classId,
               enchantChance: 0.65,
             });
+            const chestGold = Math.round(95 + zoneLv * 11 + Math.pow(zoneLv, 0.85) * 20);
             this.snapshot.groundLoot.push({
               id: nextId('loot'),
               x: wx,
               y: wy + 22,
               item,
-              gold: Math.round(45 + zoneLv * 3.5),
+              gold: chestGold,
               etherCoins: Math.max(2, Math.round(zoneLv / 18)),
               life: 70,
               dungeonId: dng.id,
             });
             this.grantXp(p, Math.round(60 + zoneLv * 24));
+          }
+        }
+
+        // Boss Chest interaction (strictly locked while boss is alive; unlocked & lootable once defeated)
+        if (
+          dng.floor >= dng.maxFloors &&
+          dng.bossChestTx !== undefined &&
+          dng.bossChestTy !== undefined &&
+          !dng.bossChestOpened
+        ) {
+          const bcx = dng.bossChestTx * TILE_SIZE + TILE_SIZE / 2;
+          const bcy = dng.bossChestTy * TILE_SIZE + TILE_SIZE / 2;
+          const dBoss = dist(p.x, p.y, bcx, bcy);
+          if (!dng.bossChestUnlocked) {
+            if (dBoss < 64 || (pressedInteract && dBoss < 84)) {
+              const lastWarn = this.lastBossChestWarnAt.get(p.id) ?? -99;
+              if (this.snapshot.time - lastWarn >= 2.2) {
+                this.lastBossChestWarnAt.set(p.id, this.snapshot.time);
+                this.pushEffect({
+                  kind: 'hit_text',
+                  x: bcx,
+                  y: bcy - 22,
+                  text: 'Derrota al Jefe de la mazmorra para desbloquear',
+                  color: '#f87171',
+                  life: 1.8,
+                  maxLife: 1.8,
+                  dungeonId: dng.id,
+                });
+              }
+            }
+          } else if (dBoss < 56 || (pressedInteract && dBoss < 76)) {
+            dng.bossChestOpened = true;
+            this.markChestOpened(`${dng.id}:${dng.floor}:${dng.bossChestTx},${dng.bossChestTy}`);
+            const zoneLv = Math.max(5, dng.level + dng.maxFloors * 3);
+            const r1 = rollMobDropRarity(zoneLv, true, true);
+            const r2 = rollMobDropRarity(zoneLv, true, true);
+            const reward1 = generateProceduralItem(zoneLv, r1, {
+              classRestriction: p.classId,
+              enchantChance: 0.85,
+            });
+            const reward2 = generateProceduralItem(zoneLv, r2, {
+              enchantChance: 0.72,
+            });
+            const bossGold = Math.round(280 + zoneLv * 28 + Math.pow(zoneLv, 0.9) * 58);
+            const book = pickSkillBookForDrop(zoneLv, p.classId, p.learnedSkills);
+            this.snapshot.groundLoot.push(
+              {
+                id: nextId('loot'),
+                x: bcx - 16,
+                y: bcy + 18,
+                item: reward1,
+                gold: bossGold,
+                life: 90,
+                dungeonId: dng.id,
+              },
+              {
+                id: nextId('loot'),
+                x: bcx + 16,
+                y: bcy + 18,
+                item: reward2,
+                etherCoins: Math.max(5, Math.round(zoneLv / 12) + 4),
+                skillBookId: book.id,
+                life: 90,
+                dungeonId: dng.id,
+              }
+            );
+            this.grantXp(p, Math.round(140 + zoneLv * 32));
+            this.pushEffect({
+              kind: 'nova',
+              x: bcx,
+              y: bcy,
+              radius: 75,
+              color: '#fbbf24',
+              life: 0.6,
+              maxLife: 0.6,
+              dungeonId: dng.id,
+            });
+            this.pushEffect({
+              kind: 'level_up',
+              x: bcx,
+              y: bcy - 28,
+              text: '¡COFRE DEL JEFE ABIERTO!',
+              color: '#fbbf24',
+              life: 2.2,
+              maxLife: 2.2,
+              dungeonId: dng.id,
+            });
           }
         }
 
@@ -4043,6 +4335,59 @@ export class RpgSimulation {
           const nwx = dng.nextPortalTx * TILE_SIZE + TILE_SIZE / 2;
           const nwy = dng.nextPortalTy * TILE_SIZE + TILE_SIZE / 2;
           if (dist(p.x, p.y, nwx, nwy) <= 78) {
+            if (dng.floor >= dng.maxFloors) {
+              const exitX = dng.tx * TILE_SIZE + TILE_SIZE / 2;
+              const exitY = dng.ty * TILE_SIZE + TILE_SIZE / 2;
+
+              // Relocate any remaining dropped loot & death bags outside to the dungeon entrance
+              for (const gl of this.snapshot.groundLoot) {
+                if (gl.dungeonId === dng.id) {
+                  delete gl.dungeonId;
+                  gl.x = exitX + (Math.random() - 0.5) * 32;
+                  gl.y = exitY + (Math.random() - 0.5) * 32;
+                }
+              }
+              for (const bag of this.snapshot.deathBags) {
+                if (bag.dungeonId === dng.id) {
+                  delete bag.dungeonId;
+                  bag.x = exitX + (Math.random() - 0.5) * 28;
+                  bag.y = exitY + (Math.random() - 0.5) * 28;
+                }
+              }
+
+              const bonusXp = Math.round(140 * Math.pow(dng.level + dng.maxFloors * 2, 1.22));
+              for (const pl of this.snapshot.players) {
+                if (pl.activeDungeonId === dng.id) {
+                  pl.x = pl.returnX ?? exitX;
+                  pl.y = pl.returnY ?? exitY;
+                  pl.z = 0;
+                  pl.vz = 0;
+                  pl.activeDungeonId = null;
+                  pl.pendingCast = null;
+                  pl.activeChannel = null;
+                  if (pl.respawnTimer <= 0) {
+                    this.grantXp(pl, bonusXp);
+                  }
+                }
+              }
+
+              this.snapshot.dungeons = this.snapshot.dungeons.filter((d) => d.id !== dng.id);
+              const leftInZone = this.snapshot.dungeons.filter((d) => d.zoneId === dng.zoneId).length;
+              this.dungeonZoneTimers[dng.zoneId] = leftInZone === 0 ? 18 : 48;
+              this.syncWildEnemySpawns(true);
+
+              this.pushEffect({
+                kind: 'level_up',
+                x: exitX,
+                y: exitY - 30,
+                text: `¡MAZMORRA COMPLETADA: ${dng.name}!`,
+                color: dng.color,
+                life: 2.8,
+                maxLife: 2.8,
+              });
+              return;
+            }
+
             dng.floor += 1;
             dng.portalOpen = false;
             const zone = DUNGEON_ZONES.find((z) => z.id === dng.zoneId) ?? DUNGEON_ZONES[0];
@@ -4057,6 +4402,10 @@ export class RpgSimulation {
             dng.entranceTy = nextLayout.entranceTy;
             dng.nextPortalTx = nextLayout.nextPortalTx;
             dng.nextPortalTy = nextLayout.nextPortalTy;
+            dng.bossChestTx = isFinalFloor ? nextLayout.bossChestSpot?.tx : undefined;
+            dng.bossChestTy = isFinalFloor ? nextLayout.bossChestSpot?.ty : undefined;
+            dng.bossChestUnlocked = false;
+            dng.bossChestOpened = false;
             const nextCount = Math.min(nextLayout.mobSpots.length, 5 + dng.floor);
             const floorBaseLv = Math.max(
               1,
@@ -4200,12 +4549,12 @@ export class RpgSimulation {
       }
 
       for (const key of this.mapData.chestKeys) {
-        if (this.snapshot.openedChests.includes(key)) continue;
+        if (this.openedChestSet.has(key)) continue;
         const [cx, cy] = key.split(',').map(Number);
         const wx = cx * TILE_SIZE + TILE_SIZE / 2;
         const wy = cy * TILE_SIZE + TILE_SIZE / 2;
         if (dist(p.x, p.y, wx, wy) < 52) {
-          this.snapshot.openedChests.push(key);
+          this.markChestOpened(key);
           const zoneLv = getZoneSuggestedLevel(cx, cy);
           const chestRarity = rollMobDropRarity(zoneLv, true, zoneLv >= 1000);
           const item = generateProceduralItem(zoneLv, chestRarity, {
@@ -4217,7 +4566,7 @@ export class RpgSimulation {
             x: wx,
             y: wy + 22,
             item,
-            gold: Math.round(45 + zoneLv * 3.5),
+            gold: Math.round(95 + zoneLv * 11 + Math.pow(zoneLv, 0.85) * 20),
             etherCoins: Math.max(2, Math.round(zoneLv / 18)),
             life: 70,
           });
@@ -4225,53 +4574,47 @@ export class RpgSimulation {
         }
       }
 
-      // Harvest wild Medicinal / Mana / Vigor Herbs on [G] interact
-      if (pressedInteract && this.snapshot.herbs.length > 0) {
-        let bestHerbIdx = -1;
-        let bestHerbDist = 74;
-        for (let i = 0; i < this.snapshot.herbs.length; i++) {
-          const h = this.snapshot.herbs[i];
-          const hd = dist(p.x, p.y, h.x, h.y);
-          if (hd <= bestHerbDist) {
-            bestHerbDist = hd;
-            bestHerbIdx = i;
+      // Auto-harvest wild Medicinal / Mana / Vigor Herbs on proximity (no [G] required)
+      if (this.snapshot.herbs.length > 0) {
+        const remainingHerbs: typeof this.snapshot.herbs = [];
+        for (const h of this.snapshot.herbs) {
+          if (dist(p.x, p.y, h.x, h.y) <= 64) {
+            this.herbRespawnQueue.push({
+              id: h.id,
+              kind: h.kind,
+              x: h.x,
+              y: h.y,
+              timer: 32,
+            });
+            p.materials[h.kind] = (p.materials[h.kind] ?? 0) + 1;
+            this.grantXp(p, 14);
+            const meta = CRAFTING_MATERIALS[h.kind];
+            this.pushEffect({
+              kind: 'hit_text',
+              x: h.x,
+              y: h.y - 16,
+              text: `+1 ${meta.name}`,
+              color: meta.color,
+              life: 1.0,
+              maxLife: 1.0,
+            });
+            this.syncGatherQuests(p, true);
+          } else {
+            remainingHerbs.push(h);
           }
         }
-        if (bestHerbIdx >= 0) {
-          const [herb] = this.snapshot.herbs.splice(bestHerbIdx, 1);
-          this.herbRespawnQueue.push({
-            id: herb.id,
-            kind: herb.kind,
-            x: herb.x,
-            y: herb.y,
-            timer: 32,
-          });
-          p.materials[herb.kind] = (p.materials[herb.kind] ?? 0) + 1;
-          this.grantXp(p, 14);
-          const meta = CRAFTING_MATERIALS[herb.kind];
-          this.pushEffect({
-            kind: 'hit_text',
-            x: herb.x,
-            y: herb.y - 16,
-            text: `+1 ${meta.name}`,
-            color: meta.color,
-            life: 1.0,
-            maxLife: 1.0,
-          });
-          this.syncGatherQuests(p, true);
-        }
+        this.snapshot.herbs = remainingHerbs;
       }
     }
 
-    // Recover owner's dropped Death Backpack(s) in current world
+    // Auto-recover owner's dropped Death Backpack(s) within 3.5 world units
     if (this.snapshot.deathBags.length > 0) {
-      const pickupRange = pressedInteract ? 74 : 46;
       const remainingBags: typeof this.snapshot.deathBags = [];
       for (const bag of this.snapshot.deathBags) {
         if (
           bag.ownerId === p.id &&
           (bag.dungeonId ?? null) === (p.activeDungeonId ?? null) &&
-          dist(p.x, p.y, bag.x, bag.y) <= pickupRange
+          dist(p.x, p.y, bag.x, bag.y) <= LOOT_MAGNET_RADIUS_SIM
         ) {
           p.gold += bag.gold;
           p.hpPotions += bag.hpPotions;
@@ -4319,158 +4662,168 @@ export class RpgSimulation {
       this.snapshot.deathBags = remainingBags;
     }
 
-    let pickedOneEquip = false;
+    // Total Magnetic Auto-Pickup for ALL ground loot within 3.5 world units (no [G] required)
     const remainingLoot: typeof this.snapshot.groundLoot = [];
     for (const l of this.snapshot.groundLoot) {
       if ((l.dungeonId ?? null) !== (p.activeDungeonId ?? null)) {
         remainingLoot.push(l);
         continue;
       }
+      const grace = this.manualDropGrace.get(l.id);
+      if (grace) {
+        if (this.snapshot.time >= grace.until) {
+          this.manualDropGrace.delete(l.id);
+        } else if (grace.playerId === p.id) {
+          remainingLoot.push(l);
+          continue;
+        }
+      }
       const dLoot = dist(p.x, p.y, l.x, l.y);
-      const isItemDrop = Boolean(l.item);
-      const wantsCollect = isItemDrop
-        ? pressedInteract && dLoot < 76 && !pickedOneEquip
-        : dLoot < 34 || (pressedInteract && dLoot < 76);
+      if (dLoot > LOOT_MAGNET_RADIUS_SIM) {
+        remainingLoot.push(l);
+        continue;
+      }
 
-      if (wantsCollect) {
-        if (l.gold) {
-          p.gold += l.gold;
-          this.pushEffect({
-            kind: 'hit_text',
-            x: p.x,
-            y: p.y - 22,
-            text: `+${l.gold} Oro`,
-            color: '#fbbf24',
-            life: 0.8,
-            maxLife: 0.8,
-            dungeonId: p.activeDungeonId ?? undefined,
-          });
+      // Full backpack protection: leave weapons/armors untouched on the ground if inventory cannot hold them
+      if (l.item && !this.canCollectEquipmentDrop(p, l.item)) {
+        this.notifyBagFullThrottled(p);
+        remainingLoot.push(l);
+        continue;
+      }
+
+      // Smooth magnetic attraction toward player inside 3.5-unit aura
+      if (dLoot > LOOT_COLLECT_RADIUS_SIM) {
+        const pullSpeed = 300 + (LOOT_MAGNET_RADIUS_SIM - dLoot) * 4.6;
+        const stepDist = Math.min(dLoot, pullSpeed * Math.max(dt, 0.016));
+        const inv = 1 / dLoot;
+        l.x += (p.x - l.x) * inv * stepDist;
+        l.y += (p.y - l.y) * inv * stepDist;
+        if (dist(p.x, p.y, l.x, l.y) > LOOT_COLLECT_RADIUS_SIM) {
+          remainingLoot.push(l);
+          continue;
         }
-        if (l.etherCoins) {
-          p.etherCoins += l.etherCoins;
-          this.pushEffect({
-            kind: 'hit_text',
-            x: p.x,
-            y: p.y - 30,
-            text: `+${l.etherCoins} Áureos`,
-            color: '#38bdf8',
-            life: 0.95,
-            maxLife: 0.95,
-            dungeonId: p.activeDungeonId ?? undefined,
-          });
-        }
-        if (l.skillBookId) {
-          const sk = getSkillById(l.skillBookId);
-          if (sk && sk.classId === p.classId && !p.learnedSkills.includes(sk.id)) {
-            this.learnSkill(p, sk.id);
-          } else if (sk) {
-            p.etherCoins += 1;
-            this.grantXp(p, Math.round(40 + sk.requirements.minLevel * 10));
-            this.pushEffect({
-              kind: 'hit_text',
-              x: p.x,
-              y: p.y - 26,
-              text: `Tomo (${sk.name}) -> +1 Áureo`,
-              color: '#c084fc',
-              life: 1.0,
-              maxLife: 1.0,
-              dungeonId: p.activeDungeonId ?? undefined,
-            });
-          }
-        }
-        if (l.potionKind) {
-          const pMeta = POTION_META[l.potionKind];
-          if (l.potionKind === 'hp') p.hpPotions += 1;
-          else if (l.potionKind === 'mp') p.mpPotions += 1;
-          else if (l.potionKind === 'energy') p.energyPotions += 1;
-          else p.escapeScrolls += 1;
-          syncPotionsToGrid(p);
-          this.pushEffect({
-            kind: 'hit_text',
-            x: p.x,
-            y: p.y - 22,
-            text: `+1 ${pMeta.name}`,
-            color: pMeta.color,
-            life: 0.85,
-            maxLife: 0.85,
-            dungeonId: p.activeDungeonId ?? undefined,
-          });
-        }
-        if (l.materialId) {
-          const amt = l.materialCount ?? 1;
-          p.materials[l.materialId] = (p.materials[l.materialId] ?? 0) + amt;
-          const mMeta = CRAFTING_MATERIALS[l.materialId];
+      }
+
+      if (l.gold) {
+        p.gold += l.gold;
+        this.pushEffect({
+          kind: 'hit_text',
+          x: p.x,
+          y: p.y - 22,
+          text: `+${l.gold} Oro`,
+          color: '#fbbf24',
+          life: 0.8,
+          maxLife: 0.8,
+          dungeonId: p.activeDungeonId ?? undefined,
+        });
+      }
+      if (l.etherCoins) {
+        p.etherCoins += l.etherCoins;
+        this.pushEffect({
+          kind: 'hit_text',
+          x: p.x,
+          y: p.y - 30,
+          text: `+${l.etherCoins} Áureos`,
+          color: '#38bdf8',
+          life: 0.95,
+          maxLife: 0.95,
+          dungeonId: p.activeDungeonId ?? undefined,
+        });
+      }
+      if (l.skillBookId) {
+        const sk = getSkillById(l.skillBookId);
+        if (sk && sk.classId === p.classId && !p.learnedSkills.includes(sk.id)) {
+          this.learnSkill(p, sk.id);
+        } else if (sk) {
+          p.etherCoins += 1;
+          this.grantXp(p, Math.round(40 + sk.requirements.minLevel * 10));
           this.pushEffect({
             kind: 'hit_text',
             x: p.x,
             y: p.y - 26,
-            text: `+${amt} ${mMeta.name}`,
-            color: mMeta.color,
+            text: `Tomo (${sk.name}) -> +1 Áureo`,
+            color: '#c084fc',
             life: 1.0,
             maxLife: 1.0,
             dungeonId: p.activeDungeonId ?? undefined,
           });
-          this.syncGatherQuests(p, true);
         }
-        if (l.item) {
-          const item = l.item;
-          const cur = p.equipment[item.slot];
-          const classMatches =
-            !item.classRestriction ||
-            item.classRestriction === 'all' ||
-            item.classRestriction === p.classId;
-          const levelMatches = p.level >= (item.requiredLevel ?? item.level);
-          const isAutoUpgrade = !cur && classMatches && levelMatches;
+      }
+      if (l.potionKind) {
+        const pMeta = POTION_META[l.potionKind];
+        if (l.potionKind === 'hp') p.hpPotions += 1;
+        else if (l.potionKind === 'mp') p.mpPotions += 1;
+        else if (l.potionKind === 'energy') p.energyPotions += 1;
+        else p.escapeScrolls += 1;
+        syncPotionsToGrid(p);
+        this.pushEffect({
+          kind: 'hit_text',
+          x: p.x,
+          y: p.y - 22,
+          text: `+1 ${pMeta.name}`,
+          color: pMeta.color,
+          life: 0.85,
+          maxLife: 0.85,
+          dungeonId: p.activeDungeonId ?? undefined,
+        });
+      }
+      if (l.materialId) {
+        const amt = l.materialCount ?? 1;
+        p.materials[l.materialId] = (p.materials[l.materialId] ?? 0) + amt;
+        const mMeta = CRAFTING_MATERIALS[l.materialId];
+        this.pushEffect({
+          kind: 'hit_text',
+          x: p.x,
+          y: p.y - 26,
+          text: `+${amt} ${mMeta.name}`,
+          color: mMeta.color,
+          life: 1.0,
+          maxLife: 1.0,
+          dungeonId: p.activeDungeonId ?? undefined,
+        });
+        this.syncGatherQuests(p, true);
+      }
+      if (l.item) {
+        const item = l.item;
+        const cur = p.equipment[item.slot];
+        const classMatches =
+          !item.classRestriction ||
+          item.classRestriction === 'all' ||
+          item.classRestriction === p.classId;
+        const levelMatches = p.level >= (item.requiredLevel ?? item.level);
+        const isAutoUpgrade = !cur && classMatches && levelMatches;
 
-          if (isAutoUpgrade) {
-            pickedOneEquip = true;
-            p.equipment[item.slot] = item;
-            const d = getDerivedStats(p);
-            p.maxHp = d.maxHp;
-            p.maxMp = d.maxMp;
-            p.maxEnergy = d.maxEnergy;
-            this.pushEffect({
-              kind: 'hit_text',
-              x: p.x,
-              y: p.y - 28,
-              text: `Equipado: ${item.name}`,
-              color: '#38bdf8',
-              life: 1.2,
-              maxLife: 1.2,
-              dungeonId: p.activeDungeonId ?? undefined,
-            });
-            continue;
-          } else if (addEquipmentToGrid(p, item)) {
-            pickedOneEquip = true;
-            this.pushEffect({
-              kind: 'hit_text',
-              x: p.x,
-              y: p.y - 24,
-              text: `Mochila (${getUsedInventorySpace(p.inventory)}/${MAX_INVENTORY_SPACE}): ${item.name}`,
-              color: '#c084fc',
-              life: 1.0,
-              maxLife: 1.0,
-              dungeonId: p.activeDungeonId ?? undefined,
-            });
-            continue;
-          } else {
-            pickedOneEquip = true;
-            this.pushEffect({
-              kind: 'hit_text',
-              x: p.x,
-              y: p.y - 24,
-              text: `Mochila llena (${getUsedInventorySpace(p.inventory)}/${MAX_INVENTORY_SPACE} esp.)`,
-              color: '#f87171',
-              life: 1.2,
-              maxLife: 1.2,
-              dungeonId: p.activeDungeonId ?? undefined,
-            });
-            remainingLoot.push(l);
-            continue;
-          }
+        if (isAutoUpgrade) {
+          p.equipment[item.slot] = item;
+          const d = getDerivedStats(p);
+          p.maxHp = d.maxHp;
+          p.maxMp = d.maxMp;
+          p.maxEnergy = d.maxEnergy;
+          this.pushEffect({
+            kind: 'hit_text',
+            x: p.x,
+            y: p.y - 28,
+            text: `Equipado: ${item.name}`,
+            color: '#38bdf8',
+            life: 1.2,
+            maxLife: 1.2,
+            dungeonId: p.activeDungeonId ?? undefined,
+          });
+        } else if (addEquipmentToGrid(p, item)) {
+          this.pushEffect({
+            kind: 'hit_text',
+            x: p.x,
+            y: p.y - 24,
+            text: `Mochila (${getUsedInventorySpace(p.inventory)}/${MAX_INVENTORY_SPACE}): ${item.name}`,
+            color: '#c084fc',
+            life: 1.0,
+            maxLife: 1.0,
+            dungeonId: p.activeDungeonId ?? undefined,
+          });
+        } else {
+          this.notifyBagFullThrottled(p);
+          remainingLoot.push(l);
         }
-      } else {
-        remainingLoot.push(l);
       }
     }
     this.snapshot.groundLoot = remainingLoot;
@@ -4626,7 +4979,7 @@ export class RpgSimulation {
 
     // Step forward subtly on melee swings for crisp weapon feel
     const lungeStep = isFinisher ? 16 : comboStep === 1 ? 12 : 9;
-    this.moveWithCollision(p, p.facingX * lungeStep, p.facingY * lungeStep, 12, p.activeDungeonId);
+    this.moveWithCollision(p, p.facingX * lungeStep, p.facingY * lungeStep, 12, p.activeDungeonId, p);
 
     const swingAngle =
       comboStep === 0 ? baseAngle - 0.14 : comboStep === 1 ? baseAngle + 0.14 : baseAngle;
@@ -4675,8 +5028,6 @@ export class RpgSimulation {
         dungeonId: dngScope,
       });
     }
-
-    this.checkCrateBreak(hitX, hitY, isFinisher ? 40 : 30, p.activeDungeonId);
 
     const stepDamageMult = isFinisher ? (isVanguard ? 1.38 : 1.34) : isShieldBash ? 0.92 : 1;
     const basicDmg =
@@ -5110,11 +5461,6 @@ export class RpgSimulation {
 
       // Continuous beams are rendered persistently per-caster in threeRenderer.ts from p.activeChannel (zero flicker)
 
-      if (endZ - endGround < 75) {
-        this.checkCrateBreak((p.x + endX) * 0.5, (p.y + endY) * 0.5, prof.radius + 14, p.activeDungeonId);
-        this.checkCrateBreak(endX, endY, prof.radius + 10, p.activeDungeonId);
-      }
-
       const tickDmg = basePow * prof.powerMult * critMult;
       for (const e of this.snapshot.enemies) {
         if (e.hp <= 0 || !sameWorld(e.dungeonId)) continue;
@@ -5203,7 +5549,6 @@ export class RpgSimulation {
         maxLife: 0.32,
         dungeonId: dngScope,
       });
-      this.checkCrateBreak(p.x, p.y, prof.radius, p.activeDungeonId);
       for (const e of this.snapshot.enemies) {
         if (e.hp <= 0 || !sameWorld(e.dungeonId) || (e.z ?? 0) > 74 + (p.z ?? 0)) continue;
         if (dist(p.x, p.y, e.x, e.y) <= prof.radius) {
@@ -5388,7 +5733,6 @@ export class RpgSimulation {
           maxLife: 0.34,
           dungeonId: dngScope,
         });
-        this.checkCrateBreak(hx, hy, 45, p.activeDungeonId);
         for (const e of this.snapshot.enemies) {
           if (sameWorld(e.dungeonId) && (e.z ?? 0) <= 72 + (p.z ?? 0) && dist(hx, hy, e.x, e.y) <= prof.range) {
             this.damageEnemy(e, basePow * prof.powerMult * critMult, crit, p.id, p.facingX * 26, p.facingY * 26, sk.id, prof.element);
@@ -5443,8 +5787,7 @@ export class RpgSimulation {
         const stepDist = prof.range / steps;
         const hitSet = new Set<string>();
         for (let i = 0; i < steps; i++) {
-          this.moveWithCollision(p, p.facingX * stepDist, p.facingY * stepDist, 12, p.activeDungeonId);
-          this.checkCrateBreak(p.x, p.y, 34, p.activeDungeonId);
+          this.moveWithCollision(p, p.facingX * stepDist, p.facingY * stepDist, 12, p.activeDungeonId, p);
           for (const e of this.snapshot.enemies) {
             if (sameWorld(e.dungeonId) && (e.z ?? 0) <= 74 + (p.z ?? 0) && !hitSet.has(e.id) && dist(p.x, p.y, e.x, e.y) <= prof.radius) {
               hitSet.add(e.id);
@@ -5486,7 +5829,6 @@ export class RpgSimulation {
           maxLife: 0.62,
           dungeonId: dngScope,
         });
-        this.checkCrateBreak(p.x, p.y, prof.radius, p.activeDungeonId);
         for (const e of this.snapshot.enemies) {
           if (sameWorld(e.dungeonId) && (e.z ?? 0) <= 78 + (p.z ?? 0) && dist(p.x, p.y, e.x, e.y) <= prof.radius) {
             this.damageEnemy(e, basePow * prof.powerMult * critMult, crit, p.id, 0, 0, sk.id, prof.element);
@@ -5514,7 +5856,6 @@ export class RpgSimulation {
           maxLife: 0.62,
           dungeonId: dngScope,
         });
-        this.checkCrateBreak(p.x, p.y, prof.radius, p.activeDungeonId);
         for (const e of this.snapshot.enemies) {
           if (sameWorld(e.dungeonId) && (e.z ?? 0) <= 78 + (p.z ?? 0) && dist(p.x, p.y, e.x, e.y) <= prof.radius) {
             const dx = e.x - p.x;
@@ -5878,7 +6219,6 @@ export class RpgSimulation {
           maxLife: 1.05,
           dungeonId: dngScope,
         });
-        this.checkCrateBreak(mx, my, prof.radius, p.activeDungeonId);
         for (const e of this.snapshot.enemies) {
           if (sameWorld(e.dungeonId) && dist(mx, my, e.x, e.y) <= prof.radius) {
             this.damageEnemy(e, basePow * prof.powerMult * critMult, crit, p.id, 0, 0, sk.id, prof.element ?? 'fire');
@@ -6165,7 +6505,18 @@ export class RpgSimulation {
         chilled = true;
       }
     }
-    e.statuses = e.statuses.filter((s) => s.remaining > 0);
+    if (e.statuses.length > 0) {
+      let hasExpiredStatus = false;
+      for (let si = 0; si < e.statuses.length; si++) {
+        if (e.statuses[si].remaining <= 0) {
+          hasExpiredStatus = true;
+          break;
+        }
+      }
+      if (hasExpiredStatus) {
+        e.statuses = e.statuses.filter((s) => s.remaining > 0);
+      }
+    }
     e.vx = 0;
     e.vy = 0;
     if (stunned) return;
@@ -6184,20 +6535,27 @@ export class RpgSimulation {
     let nearestDist = Infinity;
 
     // 1. Honor active Taunt lock-on first (forces monsters onto Heavy Knight)
-    const tauntFx = e.statuses.find((s) => s.id === 'taunt');
-    if (tauntFx) {
-      const taunter = this.snapshot.players.find((pl) => pl.id === tauntFx.sourceId);
+    let tauntSourceId: string | null = null;
+    for (let si = 0; si < e.statuses.length; si++) {
+      if (e.statuses[si].id === 'taunt') {
+        tauntSourceId = e.statuses[si].sourceId ?? null;
+        break;
+      }
+    }
+    if (tauntSourceId) {
+      const taunter = this.snapshot.players.find((pl) => pl.id === tauntSourceId);
       if (
         taunter &&
         taunter.respawnTimer <= 0 &&
         (taunter.activeDungeonId ?? null) === (e.dungeonId ?? null)
       ) {
-        const ptx = Math.floor(taunter.x / TILE_SIZE);
-        const pty = Math.floor(taunter.y / TILE_SIZE);
-        const dTaunt = dist(e.x, e.y, taunter.x, taunter.y);
-        if ((e.dungeonId || !isInTown(ptx, pty)) && dTaunt <= 680) {
+        const inTown = this.playerInTownCache.get(taunter.id) ?? false;
+        const dx = e.x - taunter.x;
+        const dy = e.y - taunter.y;
+        const dSq = dx * dx + dy * dy;
+        if ((e.dungeonId || !inTown) && dSq <= 680 * 680) {
           nearest = taunter;
-          nearestDist = dTaunt;
+          nearestDist = Math.sqrt(dSq);
         }
       }
     }
@@ -6205,17 +6563,20 @@ export class RpgSimulation {
     // 2. Otherwise pick target using natural Threat / Aggro weighting (Vanguard attracts enemies over squishy allies)
     if (!nearest) {
       let bestWeightedScore = Infinity;
-      for (const p of this.snapshot.players) {
+      const eDungeon = e.dungeonId ?? null;
+      for (let pi = 0; pi < this.snapshot.players.length; pi++) {
+        const p = this.snapshot.players[pi];
         if (p.respawnTimer > 0) continue;
-        if ((p.activeDungeonId ?? null) !== (e.dungeonId ?? null)) continue;
+        if ((p.activeDungeonId ?? null) !== eDungeon) continue;
         // Monsters never aggro players standing inside Safe Cities
-        const ptx = Math.floor(p.x / TILE_SIZE);
-        const pty = Math.floor(p.y / TILE_SIZE);
-        if (!e.dungeonId && isInTown(ptx, pty)) continue;
-        const d = dist(e.x, e.y, p.x, p.y);
-        const pd = getDerivedStats(p);
+        if (!e.dungeonId && this.playerInTownCache.get(p.id)) continue;
         const playerPullRange = baseAggroRange * (p.classId === 'vanguard' ? 1.32 : 1.0);
-        if (d > playerPullRange) continue;
+        const dx = e.x - p.x;
+        const dy = e.y - p.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq > playerPullRange * playerPullRange) continue;
+        const d = Math.sqrt(dSq);
+        const pd = this.playerDerivedCache.get(p.id) ?? getDerivedStats(p);
         const weighted = d / pd.aggroWeight;
         if (weighted < bestWeightedScore) {
           bestWeightedScore = weighted;
@@ -6312,15 +6673,18 @@ export class RpgSimulation {
       (e.isBoss || e.isNamedElite || e.type === 'necromancer' || e.type === 'lich') &&
       (e.summonCooldown ?? 0) <= 0;
     if (canSummonMinions) {
-      const globalSummoned = this.snapshot.enemies.filter(
-        (m) => m.isSummoned && (m.dungeonId ?? null) === (e.dungeonId ?? null)
-      ).length;
-      const localSummoned = this.snapshot.enemies.filter(
-        (m) =>
-          m.isSummoned &&
-          (m.dungeonId ?? null) === (e.dungeonId ?? null) &&
-          dist(m.x, m.y, e.x, e.y) < 340
-      ).length;
+      let globalSummoned = 0;
+      let localSummoned = 0;
+      const eDungeon = e.dungeonId ?? null;
+      const allEnemies = this.snapshot.enemies;
+      for (let mi = 0; mi < allEnemies.length; mi++) {
+        const m = allEnemies[mi];
+        if (!m.isSummoned || (m.dungeonId ?? null) !== eDungeon) continue;
+        globalSummoned++;
+        const mdx = m.x - e.x;
+        const mdy = m.y - e.y;
+        if (mdx * mdx + mdy * mdy < 340 * 340) localSummoned++;
+      }
       if (globalSummoned < 18 && localSummoned < 4) {
         e.summonCooldown = e.type === 'demon_king' ? 16 : e.isBoss ? 19 : 24;
         const summonCount = e.type === 'demon_king' || e.type === 'warden' || e.type === 'dragon' ? 3 : 2;
@@ -6362,7 +6726,6 @@ export class RpgSimulation {
           const t = curMap.tiles[sy * curMap.width + sx];
           const blockedTile =
             isTileSolid(t) ||
-            t === TILE_CRATE ||
             t === TILE_CHEST ||
             (!e.dungeonId && isInTown(sx, sy));
           const finalTx = blockedTile ? Math.floor(e.x / TILE_SIZE) : sx;
@@ -6727,7 +7090,9 @@ export class RpgSimulation {
   }
 
   private updateProjectiles(dt: number) {
+    if (this.snapshot.projectiles.length === 0) return;
     const alive: typeof this.snapshot.projectiles = [];
+    let enemyMapBuilt = false;
 
     for (const prj of this.snapshot.projectiles) {
       prj.life -= dt;
@@ -6742,7 +7107,17 @@ export class RpgSimulation {
 
       let consumed = false;
       if (prj.isEnemy) {
-        const attackerEnemy = this.snapshot.enemies.find((en) => en.id === prj.ownerId);
+        if (!enemyMapBuilt) {
+          this.enemyByIdCache.clear();
+          for (let ei = 0; ei < this.snapshot.enemies.length; ei++) {
+            const en = this.snapshot.enemies[ei];
+            this.enemyByIdCache.set(en.id, en);
+          }
+          enemyMapBuilt = true;
+        }
+        const attackerEnemy = this.enemyByIdCache.get(prj.ownerId);
+        const maxDist = prj.radius + 14;
+        const maxDistSq = maxDist * maxDist;
         for (const p of this.snapshot.players) {
           if (
             p.respawnTimer > 0 ||
@@ -6751,11 +7126,16 @@ export class RpgSimulation {
           ) {
             continue;
           }
+          const dx = prj.x - p.x;
+          const dy = prj.y - p.y;
+          const xySq = dx * dx + dy * dy;
+          if (xySq > maxDistSq) continue;
           const pCenterZ =
             (prj.absZ ? getSimGroundHeightForWorld(p.x, p.y, prj.dungeonId) : 0) +
             (p.z ?? 0) +
             24;
-          if (Math.hypot(prj.x - p.x, prj.y - p.y, (pz - pCenterZ) * 0.65) <= prj.radius + 14) {
+          const dz = (pz - pCenterZ) * 0.65;
+          if (xySq + dz * dz <= maxDistSq) {
             prj.hitIds.push(p.id);
             this.damagePlayer(p, prj.damage, attackerEnemy);
             prj.pierce -= 1;
@@ -6775,10 +7155,17 @@ export class RpgSimulation {
             continue;
           }
           const hitRad = e.type === 'demon_king' ? 28 : e.isBoss ? 24 : e.isFlying ? 20 : 15;
+          const maxDist = prj.radius + hitRad;
+          const maxDistSq = maxDist * maxDist;
+          const dx = prj.x - e.x;
+          const dy = prj.y - e.y;
+          const xySq = dx * dx + dy * dy;
+          if (xySq > maxDistSq) continue;
           const ez =
             (prj.absZ ? getSimGroundHeightForWorld(e.x, e.y, prj.dungeonId) : 0) +
             this.getEnemyCenterZ(e);
-          if (Math.hypot(prj.x - e.x, prj.y - e.y, pz - ez) <= prj.radius + hitRad) {
+          const dz = pz - ez;
+          if (xySq + dz * dz <= maxDistSq) {
             prj.hitIds.push(e.id);
             if (prj.aoeRadius) {
               this.triggerProjectileAoe(prj);
@@ -6813,18 +7200,11 @@ export class RpgSimulation {
       if (consumed) continue;
 
       if (relZ < 2) {
-        if (!prj.isEnemy) {
-          this.checkCrateBreak(prj.x, prj.y, prj.radius + 10, prj.dungeonId);
-        }
         if (prj.aoeRadius) {
           prj.z = gH + 8;
           this.triggerProjectileAoe(prj);
         }
         continue;
-      }
-
-      if (!prj.isEnemy && relZ < 48) {
-        this.checkCrateBreak(prj.x, prj.y, prj.radius + 4, prj.dungeonId);
       }
 
       if (
@@ -6846,9 +7226,8 @@ export class RpgSimulation {
 
   private triggerProjectileAoe(prj: GameSnapshot['projectiles'][number]) {
     const rad = prj.aoeRadius ?? 70;
+    const radSq = rad * rad;
     const pz = prj.z ?? 26;
-    const gH = prj.absZ ? getSimGroundHeightForWorld(prj.x, prj.y, prj.dungeonId) : 0;
-    const relZ = pz - gH;
     this.pushEffect({
       kind: 'nova',
       skillKind: prj.skillKind ?? 'fireball',
@@ -6862,15 +7241,17 @@ export class RpgSimulation {
       maxLife: 0.65,
       dungeonId: prj.dungeonId,
     });
-    if (relZ < 64) {
-      this.checkCrateBreak(prj.x, prj.y, rad, prj.dungeonId);
-    }
     for (const e of this.snapshot.enemies) {
-      if ((e.dungeonId ?? null) !== (prj.dungeonId ?? null)) continue;
+      if (e.hp <= 0 || (e.dungeonId ?? null) !== (prj.dungeonId ?? null)) continue;
+      const dx = prj.x - e.x;
+      const dy = prj.y - e.y;
+      const xySq = dx * dx + dy * dy;
+      if (xySq > radSq) continue;
       const ez =
         (prj.absZ ? getSimGroundHeightForWorld(e.x, e.y, prj.dungeonId) : 0) +
         this.getEnemyCenterZ(e);
-      if (e.hp > 0 && Math.hypot(prj.x - e.x, prj.y - e.y, (pz - ez) * 0.7) <= rad) {
+      const dz = (pz - ez) * 0.7;
+      if (xySq + dz * dz <= radSq) {
         this.damageEnemy(e, prj.damage, prj.isCrit, prj.ownerId, 0, 0, prj.skillId, prj.element);
         if (prj.statusApply) {
           this.applyStatus(e, prj.statusApply.id, prj.statusApply.duration, prj.statusApply.potency, prj.ownerId);

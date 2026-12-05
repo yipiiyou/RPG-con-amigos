@@ -10,7 +10,6 @@ import {
   updateHandMagicCircleRig,
   type ArticulatedActorRig,
 } from '../game/threeModels.ts';
-import { detectSoftwareWebGL } from '../game/threeRenderer.ts';
 
 type ShowcaseEmote = 'idle' | 'wave' | 'attack' | 'chant' | 'jump';
 type PreviewRarity = 'common' | 'rare' | 'epic' | 'relic';
@@ -237,18 +236,17 @@ export function StylizedHeroShowcase({
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
-    const isSoftwareGl = detectSoftwareWebGL();
 
     const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
+      antialias: true,
       alpha: false,
       powerPreference: 'high-performance',
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
-    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
@@ -279,7 +277,7 @@ export function StylizedHeroShowcase({
 
     const key = new THREE.DirectionalLight(0xffe4ad, 1.72);
     key.position.set(3.4, 5.5, 4.2);
-    key.castShadow = !isSoftwareGl;
+    key.castShadow = true;
     key.shadow.mapSize.set(512, 512);
     scene.add(key);
 
@@ -352,30 +350,7 @@ export function StylizedHeroShowcase({
 
     const scheduleNext = (cb: () => void) => {
       if (disposed) return;
-      if (isSoftwareGl) {
-        const gl = renderer.getContext() as WebGL2RenderingContext;
-        const sync = gl.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
-        gl.flush();
-        if (!sync) {
-          frameId = window.setTimeout(cb, 90);
-          return;
-        }
-        const poll = () => {
-          if (disposed) {
-            gl.deleteSync(sync);
-            return;
-          }
-          if (gl.getSyncParameter(sync, gl.SYNC_STATUS) === gl.UNSIGNALED) {
-            frameId = window.setTimeout(poll, 6);
-          } else {
-            gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 90);
-          }
-        };
-        frameId = window.setTimeout(poll, 6);
-      } else {
-        frameId = requestAnimationFrame(cb);
-      }
+      frameId = requestAnimationFrame(cb);
     };
 
     const tick = () => {
@@ -483,11 +458,7 @@ export function StylizedHeroShowcase({
       scheduleNext(tick);
     };
 
-    if (isSoftwareGl) {
-      tick();
-    } else {
-      frameId = requestAnimationFrame(tick);
-    }
+    frameId = requestAnimationFrame(tick);
 
     return () => {
       disposed = true;

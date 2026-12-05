@@ -20,7 +20,6 @@ import {
   canPlaceInGrid,
   ensureItemDurability,
   getItemGridDimensions,
-  getItemSellGold,
   getUsedInventorySpace,
 } from '../shared/classes.ts';
 import type {
@@ -65,7 +64,6 @@ interface InventoryPanelProps {
     slotIndex: number,
     entry: QuickbarSlotEntry | null
   ) => void;
-  onOpenHero?: () => void;
 }
 
 const CLASS_SHORT_LABELS: Record<HeroClassId | 'all', string> = {
@@ -128,7 +126,6 @@ export function InventoryPanel({
   onDropInventory,
   onUsePotion,
   onAssignQuickbarSlot,
-  onOpenHero,
 }: InventoryPanelProps) {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
@@ -330,7 +327,7 @@ export function InventoryPanel({
   };
 
   return (
-    <div className="h-full flex flex-col gap-3.5 text-xs overflow-y-auto max-h-[76vh] pr-1">
+    <div className="h-full flex flex-col gap-3 text-xs overflow-y-auto touch-pan-y overscroll-contain pr-1">
       {/* Diablo Gothic Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-[#b98942]/40 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -351,19 +348,6 @@ export function InventoryPanel({
               <span className="text-sky-300 font-mono-num">{player.etherCoins} Áureos</span>
             </div>
           </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {onOpenHero && (
-            <button
-              type="button"
-              onClick={onOpenHero}
-              className="px-2.5 py-1.5 text-[11px] font-semibold bg-[#161b22] hover:bg-[#21262d] border border-[#30363d] hover:border-amber-400/70 text-amber-200 rounded flex items-center gap-1.5 cursor-pointer"
-            >
-              <Shield className="w-3.5 h-3.5" />
-              <span>Atributos [B]</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -447,12 +431,13 @@ export function InventoryPanel({
           />
         </div>
 
-        <div
-          className="grid grid-cols-10 gap-1.5 w-full bg-[#070a10] border-2 border-[#30363d] rounded-lg p-2 select-none"
-          style={{
-            gridTemplateRows: `repeat(${INVENTORY_GRID_ROWS}, minmax(46px, auto))`,
-          }}
-        >
+        <div className="w-full overflow-x-auto touch-pan-x">
+          <div
+            className="grid grid-cols-10 gap-1.5 w-full min-w-[400px] bg-[#070a10] border-2 border-[#30363d] rounded-lg p-2 select-none"
+            style={{
+              gridTemplateRows: `repeat(${INVENTORY_GRID_ROWS}, minmax(42px, auto))`,
+            }}
+          >
           {/* Background Drop Cells */}
           {Array.from({ length: INVENTORY_GRID_COLS * INVENTORY_GRID_ROWS }).map((_, idx) => {
             const gx = idx % INVENTORY_GRID_COLS;
@@ -665,6 +650,7 @@ export function InventoryPanel({
             );
           })}
         </div>
+        </div>
       </div>
 
       {/* SECTION 3: Selected Item Inspector */}
@@ -697,7 +683,6 @@ export function InventoryPanel({
             const meetsLevel = isPotion || player.level >= reqLevel;
             const canEquip = meetsClass && meetsLevel;
             const reqClass = CLASS_SHORT_LABELS[selectedItem.classRestriction ?? 'all'];
-            const sellGold = getItemSellGold(selectedItem);
             const dur = !isPotion ? ensureItemDurability(selectedItem) : null;
 
             return (
@@ -819,9 +804,9 @@ export function InventoryPanel({
                       <button
                         type="button"
                         onClick={() => onSellInventory(player.id, selectedItem.id)}
-                        className="px-3 py-2 text-xs font-mono-num font-semibold bg-amber-500/90 hover:bg-amber-400 text-[#0d1117] rounded cursor-pointer"
+                        className="px-3 py-2 text-xs font-mono-num font-semibold bg-emerald-600/90 hover:bg-emerald-500 text-white rounded cursor-pointer"
                       >
-                        Vender +{sellGold}g
+                        Reciclar (+Mat.)
                       </button>
                     )}
                     {onDropInventory && (
@@ -841,7 +826,7 @@ export function InventoryPanel({
           })()
         ) : (
           <div className="text-[11px] text-[#6e7681]">
-            Tu mochila está vacía o selecciona un objeto para equipar, vender o asignar.
+            Tu mochila está vacía o selecciona un objeto para equipar, reciclar o asignar.
           </div>
         )}
       </div>

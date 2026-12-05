@@ -64,7 +64,7 @@ export function TutorialModal({ onClose }: TutorialModalProps) {
               </div>
               <p className="text-[#c9d1d9] leading-relaxed">
                 Pulsa <span className="font-mono-num text-white font-semibold">[1–9]</span> o abre el{' '}
-                <span className="font-mono-num text-white font-semibold">[V] Grimorio</span> para preparar un hechizo.
+                <span className="font-mono-num text-white font-semibold">[K] Grimorio</span> para preparar un hechizo.
                 Recita el conjuro en español y pronuncia su nombre para lanzarlo hacia tu mira. A maestría 10 basta decir el nombre.
               </p>
             </div>
@@ -72,11 +72,14 @@ export function TutorialModal({ onClose }: TutorialModalProps) {
             <div className="p-3.5 rounded-lg bg-[#0d1117] border border-[#30363d] space-y-1.5">
               <div className="flex items-center gap-2 font-semibold text-emerald-300">
                 <Backpack className="w-4 h-4 shrink-0" />
-                <span>Héroe [B] e Inventario [I]</span>
+                <span>Menús Independientes [I] [B] [J]</span>
               </div>
               <p className="text-[#c9d1d9] leading-relaxed">
-                Pulsa <span className="font-mono-num text-white font-semibold">[B] Héroe</span> para repartir puntos de nivel y revisar tu equipo, y{' '}
-                <span className="font-mono-num text-white font-semibold">[I] Inventario</span> para abrir tu mochila cuadrícula 8×6, equipar objetos y asignar pociones a la barra <span className="font-mono-num text-white font-semibold">[1–9]</span>.
+                <span className="font-mono-num text-white font-semibold">[I] Inventario</span> (equipo y mochila 10×6),{' '}
+                <span className="font-mono-num text-white font-semibold">[B] Héroe</span> (atributos y estadísticas),{' '}
+                <span className="font-mono-num text-white font-semibold">[J] Misiones y Gremio</span>,{' '}
+                <span className="font-mono-num text-white font-semibold">[M] Mapa</span> y{' '}
+                <span className="font-mono-num text-white font-semibold">[ESC] Opciones</span>.
               </p>
             </div>
 
@@ -98,9 +101,9 @@ export function TutorialModal({ onClose }: TutorialModalProps) {
               <span>Ciudades, Botín y Mazmorras de 5 Pisos</span>
             </div>
             <p className="text-[#c9d1d9] leading-relaxed">
-              Pulsa <span className="font-mono-num text-white font-semibold">[G]</span> cerca de aldeanos, herreros, alquimistas, hierbas o botín para interactuar o recoger. Para descansar, entra a la posada de una ciudad y habla con el posadero.
+              Todo el botín caído (armas, armaduras, materiales, pociones e ítems de misión) y las hierbas se recogen automáticamente por magnetismo al caminar cerca. Pulsa <span className="font-mono-num text-white font-semibold">[G]</span> solo para hablar con aldeanos, herreros, mercaderes o usar portales de mazmorra. Para descansar, entra a la posada de una ciudad y habla con el posadero.
               Las mazmorras teletransportan a mundos de varios pisos; usa una <span className="font-mono-num text-purple-300 font-semibold">Piedra de Retorno</span> para salir sin cerrar la mazmorra o derrota al jefe final.
-              Pulsa <span className="font-mono-num text-emerald-300 font-semibold">[K]</span> para guardar en tus 3 ranuras (además del auto-guardado cada 45s y sincronización en la nube con Google).
+              Usa el botón de <span className="font-mono-num text-emerald-300 font-semibold">Guardar</span> arriba para gestionar tus 3 ranuras (además del auto-guardado cada 45s y sincronización en la nube).
             </p>
           </div>
 
@@ -114,7 +117,7 @@ export function TutorialModal({ onClose }: TutorialModalProps) {
               <span className="font-mono-num text-white">Stick Der.</span> cámara,{' '}
               <span className="font-mono-num text-white">RT</span> ataque básico,{' '}
               <span className="font-mono-num text-white">A</span> saltar,{' '}
-              <span className="font-mono-num text-white">B</span> interactuar/recoger,{' '}
+              <span className="font-mono-num text-white">B</span> hablar / portal,{' '}
               <span className="font-mono-num text-white">LT</span> poción de vida y{' '}
               <span className="font-mono-num text-white">X / Y / LB / RB</span> ranuras 1–4.
             </p>

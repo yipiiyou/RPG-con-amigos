@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { sharedMic } from '../game/micPipeline.ts';
 import {
   type VoiceDialect,
   type VoiceEngineMode,
@@ -59,7 +60,7 @@ export function VoiceTestModal({
   const [clipResult, setClipResult] = useState<{ text?: string; error?: string } | null>(null);
 
   const streamRef = useRef<MediaStream | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const rafRef = useRef<number>(0);
   const clipTimerRef = useRef<number | null>(null);
   const clipRecorderRef = useRef<MediaRecorder | null>(null);
@@ -70,15 +71,17 @@ export function VoiceTestModal({
       cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
     }
-    if (streamRef.current) {
-      for (const t of streamRef.current.getTracks()) {
-        t.stop();
+    if (analyserSourceRef.current) {
+      try {
+        analyserSourceRef.current.disconnect();
+      } catch {
+        // ignore
       }
-      streamRef.current = null;
+      analyserSourceRef.current = null;
     }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
+    if (streamRef.current) {
+      streamRef.current = null;
+      sharedMic.releaseStream('voiceTest');
     }
     setHwTesting(false);
     setHwLevel(0);
@@ -99,10 +102,8 @@ export function VoiceTestModal({
     }
     clipRecorderRef.current = null;
     if (clipStreamRef.current) {
-      for (const t of clipStreamRef.current.getTracks()) {
-        t.stop();
-      }
       clipStreamRef.current = null;
+      sharedMic.releaseStream('voiceTest');
     }
   }, []);
 
@@ -135,28 +136,12 @@ export function VoiceTestModal({
 
       try {
         const targetId = deviceIdOverride ?? selectedDeviceId;
-        const constraints: MediaStreamConstraints = {
-          audio: targetId
-            ? {
-                deviceId: { exact: targetId },
-                echoCancellation: true,
-                noiseSuppression: true,
-              }
-            : {
-                echoCancellation: true,
-                noiseSuppression: true,
-              },
-        };
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        const stream = await sharedMic.acquireStream('voiceTest', targetId);
         streamRef.current = stream;
         setPermStatus('granted');
         await refreshDevices();
 
-        const AudioCtxCtor =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const ctx = new AudioCtxCtor();
-        audioCtxRef.current = ctx;
+        const ctx = sharedMic.getSharedAudioContext();
         if (ctx.state === 'suspended') {
           await ctx.resume().catch(() => {});
         }
@@ -166,6 +151,7 @@ export function VoiceTestModal({
         analyser.fftSize = 1024;
         analyser.smoothingTimeConstant = 0.35;
         source.connect(analyser);
+        analyserSourceRef.current = source;
 
         const buf = new Float32Array(analyser.fftSize);
         setHwTesting(true);
@@ -256,11 +242,7 @@ export function VoiceTestModal({
 
     try {
       const targetId = selectedDeviceId || voiceState.deviceId;
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: targetId
-          ? { deviceId: { exact: targetId }, echoCancellation: true, noiseSuppression: true }
-          : { echoCancellation: true, noiseSuppression: true },
-      });
+      const stream = await sharedMic.acquireStream('voiceTest', targetId);
       clipStreamRef.current = stream;
       setPermStatus('granted');
 
@@ -268,6 +250,8 @@ export function VoiceTestModal({
         ? 'audio/webm;codecs=opus'
         : MediaRecorder.isTypeSupported('audio/webm')
         ? 'audio/webm'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+        ? 'audio/mp4'
         : '';
       const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       clipRecorderRef.current = recorder;
@@ -278,9 +262,9 @@ export function VoiceTestModal({
       };
 
       recorder.onstop = async () => {
-        for (const t of stream.getTracks()) t.stop();
         clipStreamRef.current = null;
         clipRecorderRef.current = null;
+        sharedMic.releaseStream('voiceTest');
         setClipBusy('transcribing');
         try {
           const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
@@ -318,12 +302,13 @@ export function VoiceTestModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3"
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-2 sm:p-3 touch-none"
       onMouseDown={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl max-h-[90vh] bg-[#0b1018] border-2 border-amber-500/60 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-3xl max-h-[92dvh] bg-[#0b1018] border-2 border-amber-500/60 rounded-xl shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -349,7 +334,7 @@ export function VoiceTestModal({
           </button>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain p-3 sm:p-4 space-y-4">
           {/* 1. Status Diagnostic Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <div className="p-2.5 rounded-lg bg-[#0d1117] border border-[#30363d] space-y-1">

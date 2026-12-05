@@ -7,7 +7,6 @@ import {
   getItemGoldPrice,
   getItemGridDimensions,
   getItemPowerScore,
-  getItemSellGold,
   isHeavyShieldItem,
 } from '../shared/classes.ts';
 import type { HeroClassId, Item, ItemSlot } from '../shared/types.ts';
@@ -91,7 +90,6 @@ export function ItemHoverTooltip({
   const meetsLevel = playerLevel === undefined || playerLevel >= reqLv;
 
   const buyPrice = showBuyPrice ? getItemGoldPrice(item) : null;
-  const sellGold = getItemSellGold(item);
   const itemScore = isPotion ? 0 : getItemPowerScore(item);
   const eqScore = equippedCompareItem ? getItemPowerScore(equippedCompareItem) : null;
   const scoreDiff = eqScore !== null ? itemScore - eqScore : null;
@@ -294,7 +292,7 @@ export function ItemHoverTooltip({
                 {buyPrice.etherCoins > 0 ? ` · ${buyPrice.etherCoins} Áur.` : ''}
               </span>
             ) : (
-              <span className="text-amber-300">Venta: {sellGold} Oro</span>
+              <span className="text-emerald-300">Reciclable (+Mat.)</span>
             )}
             {scoreDiff !== null ? (
               <span className="font-bold text-[#c9d1d9]">

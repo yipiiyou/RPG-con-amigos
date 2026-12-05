@@ -6,7 +6,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { CRAFTING_MATERIALS, POTION_META, RARITY_COLORS } from '../shared/classes.ts';
-import { WORLD_NPCS, getQuestById } from '../shared/npcs.ts';
+import { WORLD_NPCS, auditSafeCitiesGuildAndBlacksmith, getQuestById } from '../shared/npcs.ts';
 import { getSkillById, getSkillCastAnchor } from '../shared/skills.ts';
 import type {
   DungeonInstance,
@@ -18,6 +18,7 @@ import type {
   Projectile,
   SkillEffectKind,
   VisualEffect,
+  WorldBuilding,
   WorldMapData,
 } from '../shared/types.ts';
 import {
@@ -30,7 +31,6 @@ import {
   SAFE_CITIES,
   TILE_BRIDGE,
   TILE_CHEST,
-  TILE_CRATE,
   TILE_FROST,
   TILE_GRASS,
   TILE_LAVA,
@@ -51,26 +51,28 @@ import {
   WORLD_WAYSTONES,
   createWorldMap,
   generateDungeonLayout,
-  getBiomeWeights,
   getDetailedBiomeAt,
   getGroundHeightAtWorld,
-  getRoadProximityAtTile,
   getSafeCityAt,
   getTerrainElevationAtTile,
   getTerrainHeight,
   getTileDecor,
   getZoneBiomeGround,
+  sampleTerrainHeightAndLinearRgb,
 } from '../shared/worldMap.ts';
 import {
   type ArticulatedActorRig,
+  type BorderGateRig,
+  type BossChestRig,
   type FirstPersonViewModelRig,
   SIM_TILE_WORLD_UNITS,
   SIM_TO_3D,
   applyHeroEquipmentSockets,
+  buildBorderGateMesh,
+  buildBossChestMesh,
   buildBuildingMesh,
   buildChestMesh,
   buildDeathBackpackMesh,
-  buildDestructibleMesh,
   buildDungeonPortalMesh,
   buildDungeonTorchMesh,
   buildEnemyRig,
@@ -82,17 +84,30 @@ import {
   buildOverWaterShrineMesh,
   buildShopStallMesh,
   buildShrineMesh,
+  buildSignpostMesh,
   buildWaterfallMesh,
   buildWaystoneMesh,
   buildWindmillMesh,
   disposeGroupMaterials,
+  disposeWorldCaches,
   getArmorVisualKey,
   getBootsVisualKey,
+  getCachedGeometry,
+  getCachedMaterial,
   getHelmetVisualKey,
   getShieldVisualKey,
   getWeaponVisualKey,
   updateHandMagicCircleRig,
 } from './threeModels.ts';
+import type { FogOfWarManager } from './fogOfWar.ts';
+import {
+  WORLD_BORDER_GATES,
+  WORLD_SIGNPOSTS,
+  type RecommendedDestination,
+  type WorldBorderGate,
+  type WorldSignpost,
+  isRegionUnlockedForPlayer,
+} from '../shared/progression.ts';
 import {
   createFrostParticleTexture,
   createNameHpBarTexture,
@@ -105,15 +120,12 @@ import {
   getBarkPbrTextures,
   getPixelLeavesTexture,
   getTerrainPbrTextures,
+  setProceduralTextureMaxSize,
   setTextureMaxAnisotropy,
+  updateOrCreateNameHpBarTexture,
 } from './threeTextures.ts';
 import {
-  buildCastSigilGroup,
-  buildContinuousBeamRig,
-  buildGroundZoneVfx,
-  buildProjectileVfx,
-  buildSkillEffectVfx,
-  disposeVfxGroup,
+  VfxPoolManager,
   getSkillSigilElement,
   getSkillSigilPlacement,
   updateCastSigilGroup,
@@ -121,6 +133,8 @@ import {
   updateGroundZoneVfx,
   updateProjectileVfx,
   updateSkillEffectVfx,
+  buildSkillEffectVfx,
+  disposeVfxGroup,
 } from './threeSkillVfx.ts';
 import {
   COMBAT_ELEMENT_PALETTES,
@@ -129,6 +143,13 @@ import {
   classifySkillVFX,
   updateArcSlashRibbonMesh,
 } from './combatVFX.ts';
+import {
+  type GraphicsEngineParams,
+  type GraphicsSettings,
+  deriveGraphicsEngineParams,
+  loadGraphicsSettings,
+} from './graphicsSettings.ts';
+import type { NpcDefinition } from '../shared/types.ts';
 
 // Reusable scratch math objects (Zero GC inside render loop)
 const _dummy = new THREE.Object3D();
@@ -145,15 +166,21 @@ const _heroCenter3 = new THREE.Vector3();
 const _tmpV3 = new THREE.Vector3();
 const _beamStartVec = new THREE.Vector3();
 const _beamEndVec = new THREE.Vector3();
+const _terrainRgb: [number, number, number] = [0, 0, 0];
 
-const WINDOW_RADIUS = 38; // 77x77 tiles prop window around player
+const WINDOW_RADIUS = 38; // Dungeon prop window around player
 const MAX_TILE_INSTANCES = 9200;
 const MAX_VEG_INSTANCES = 22000;
+const CHUNK_TILES = 80; // 80 tiles * 2.0 = 160x160 3D units per sector
+const CHUNK_GRID_W = Math.ceil(MAP_WIDTH / CHUNK_TILES);
+const CHUNK_GRID_H = Math.ceil(MAP_HEIGHT / CHUNK_TILES);
+const CHUNK_VISIBLE_RADIUS = 2; // Keep sectors within 2 chunks visible, hide > 2
 const EYE_HEIGHT = 1.65;
-const TERRAIN_NEAR_SEGS = 120;
+const TERRAIN_NEAR_SEGS = 84;
 const TERRAIN_NEAR_SIZE = 156;
-const TERRAIN_FAR_SEGS = 76;
+const TERRAIN_FAR_SEGS = 48;
 const TERRAIN_FAR_SIZE = 440;
+const POINT_LIGHT_POOL_SIZE = 4;
 
 export type CameraViewMode = 'first' | 'third';
 
@@ -167,24 +194,9 @@ export interface CrosshairTargetInfo {
   distanceTiles: number;
 }
 
-export function detectSoftwareWebGL(): boolean {
-  try {
-    const c = document.createElement('canvas');
-    const gl = c.getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param));
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-  } catch {
-    return true;
-  }
-}
-
 interface PlayerEntry {
   rig: ArticulatedActorRig;
-  worldSigil: THREE.Group;
+  worldSigil: THREE.Group | null;
   hpSprite: THREE.Sprite;
   lastHpKey: string;
   slotTag: string;
@@ -214,6 +226,9 @@ interface PlayerEntry {
   castSecondaryHex: number;
   lastSimX: number;
   lastSimY: number;
+  renderX: number;
+  renderY: number;
+  renderZ: number;
   pendingSkillVfxTrigger: boolean;
   auraEmitAcc: number;
 }
@@ -234,6 +249,9 @@ interface EnemyEntry {
   walkBlend: number;
   lastSimX: number;
   lastSimY: number;
+  renderX: number;
+  renderY: number;
+  renderZ: number;
   particleAcc: number;
 }
 
@@ -253,6 +271,8 @@ interface GpuParticlePool {
   sizeAttr: THREE.BufferAttribute;
   ageAttr: THREE.BufferAttribute;
   lifeAttr: THREE.BufferAttribute;
+  staticDirty: boolean;
+  aliveCount: number;
 }
 
 interface ShockwaveSlot {
@@ -266,8 +286,12 @@ interface ShockwaveSlot {
 interface NpcEntry {
   rig: ArticulatedActorRig;
   nameSprite: THREE.Sprite;
+  guildIconSprite: THREE.Sprite | null;
+  floatingBook: THREE.Object3D | null;
   tx: number;
   ty: number;
+  lastGroundY: number;
+  cachedBadge: '!' | '?' | null;
   greetTimer: number;
   wasNear: boolean;
   yawCurrent: number;
@@ -278,6 +302,11 @@ interface LootEntry {
   sprite: THREE.Sprite;
   ring?: THREE.Mesh;
   label?: THREE.Sprite;
+  renderX: number;
+  renderY: number;
+  renderZ: number;
+  lastSimX: number;
+  lastSimY: number;
 }
 
 interface EffectEntry {
@@ -286,11 +315,43 @@ interface EffectEntry {
   worldAnchored?: boolean;
 }
 
+interface ChunkStaticBucket {
+  buildings: WorldBuilding[];
+  waystones: Array<(typeof WORLD_WAYSTONES)[number]>;
+  signposts: WorldSignpost[];
+  borderGates: WorldBorderGate[];
+  shrines: Array<{ key: string; tx: number; ty: number }>;
+  chests: Array<{ key: string; tx: number; ty: number }>;
+  lamps: Array<{ tx: number; ty: number }>;
+  windmills: Array<{ tx: number; ty: number; rotY: number }>;
+}
+
+interface WorldChunkEntry {
+  key: string;
+  cx: number;
+  cy: number;
+  group: THREE.Group;
+  vegMeshes: THREE.InstancedMesh[];
+  waystones: THREE.Group[];
+  signposts: THREE.Group[];
+  borderGates: BorderGateRig[];
+  shrines: Array<{ key: string; crystal: THREE.Mesh }>;
+  chests: Array<{ key: string; closed: THREE.Group; open: THREE.Group }>;
+  windmillBlades: THREE.Object3D[];
+  lights: Array<{
+    wx: number;
+    wy: number;
+    wz: number;
+    color: number;
+    intensity: number;
+    distance: number;
+  }>;
+}
+
 export class ThreePixelWorldRenderer {
   public readonly renderer: THREE.WebGLRenderer;
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
-  public readonly isSoftwareGl: boolean;
 
   private container: HTMLElement;
   private pmremEnv: THREE.WebGLRenderTarget;
@@ -329,22 +390,42 @@ export class ThreePixelWorldRenderer {
   private tileLayers: Record<string, THREE.InstancedMesh> = {};
   private waterInst?: THREE.InstancedMesh;
   private lavaInst?: THREE.InstancedMesh;
+  private sharedLavaMat?: THREE.MeshStandardMaterial;
 
-  // Static & interactive props
-  private staticCulledEntries: Array<{ obj: THREE.Object3D; wx: number; wz: number }> = [];
-  private waystoneGroups: Array<{ group: THREE.Group; wx: number; wz: number }> = [];
-  private shrineEntries = new Map<string, { crystal: THREE.Mesh; wx: number; wz: number }>();
-  private crateMeshes = new Map<string, { mesh: THREE.Object3D; wx: number; wz: number }>();
-  private chestGroups = new Map<string, { closed: THREE.Group; open: THREE.Group; wx: number; wz: number }>();
-  private dungeonCrateMeshes = new Map<string, { mesh: THREE.Object3D; wx: number; wz: number }>();
+  // Chunked progressive overworld streaming & cached instancing
+  private overworldPropsGroup!: THREE.Group;
+  private chunkStaticIndex = new Map<string, ChunkStaticBucket>();
+  private worldChunks = new Map<string, WorldChunkEntry>();
+  private visibleChunks: WorldChunkEntry[] = [];
+  private chunkBuildQueue: Array<{ cx: number; cy: number; key: string }> = [];
+  private chunkQueuedSet = new Set<string>();
+  private starterChunkCancel: (() => void) | null = null;
+  private starterChunksRunning = false;
+  private lastChunkCx = -999;
+  private lastChunkCy = -999;
+  private disposed = false;
+
+  // Dungeon props
   private dungeonChestGroups = new Map<string, { closed: THREE.Group; open: THREE.Group; wx: number; wz: number }>();
+  private dungeonBossChest: {
+    rig: BossChestRig;
+    labelSprite: THREE.Sprite;
+    lockedTexture: THREE.CanvasTexture;
+    unlockedTexture: THREE.CanvasTexture;
+    unlocked: boolean;
+    wx: number;
+    wz: number;
+    fullKey: string;
+  } | null = null;
   private dungeonTorchEntries: Array<{ group: THREE.Group; wx: number; wz: number; seed: number }> = [];
   private dungeonExitPortal: { group: THREE.Group; labelSprite: THREE.Sprite; wx: number; wz: number } | null = null;
 
-  // Dynamic entities
+  // Dynamic entities & anti-stutter spawn streaming
   private playerEntries = new Map<string, PlayerEntry>();
   private enemyEntries = new Map<string, EnemyEntry>();
-  private npcEntries: NpcEntry[] = [];
+  private npcEntries: Array<NpcEntry | undefined> = new Array(WORLD_NPCS.length);
+  private pendingNpcs: Array<{ npc: NpcDefinition; idx: number }> = [];
+  private renderFrameCount = 0;
   private dungeonEntries = new Map<
     string,
     { group: THREE.Group; labelSprite: THREE.Sprite; lastKey: string; color: string }
@@ -408,16 +489,18 @@ export class ThreePixelWorldRenderer {
   private auroraMesh!: THREE.Mesh;
   private auroraUniforms!: { uTime: { value: number }; uOpacity: { value: number } };
   private waterfallUniformsList: Array<{ uTime: { value: number } }> = [];
-  private windmillBladesList: THREE.Object3D[] = [];
   private mirrorWaterUniforms?: { uTime: { value: number } };
+  private readonly handleWebglContextLost = (e: Event) => {
+    e.preventDefault();
+  };
   private lightPool: THREE.PointLight[] = [];
-  private lightBestDistSq = new Float32Array(12);
-  private lightBestX = new Float32Array(12);
-  private lightBestY = new Float32Array(12);
-  private lightBestZ = new Float32Array(12);
-  private lightBestCol = new Uint32Array(12);
-  private lightBestInt = new Float32Array(12);
-  private lightBestRange = new Float32Array(12);
+  private lightBestDistSq = new Float32Array(POINT_LIGHT_POOL_SIZE);
+  private lightBestX = new Float32Array(POINT_LIGHT_POOL_SIZE);
+  private lightBestY = new Float32Array(POINT_LIGHT_POOL_SIZE);
+  private lightBestZ = new Float32Array(POINT_LIGHT_POOL_SIZE);
+  private lightBestCol = new Uint32Array(POINT_LIGHT_POOL_SIZE);
+  private lightBestInt = new Float32Array(POINT_LIGHT_POOL_SIZE);
+  private lightBestRange = new Float32Array(POINT_LIGHT_POOL_SIZE);
   private heroStaffLight!: THREE.PointLight;
   private heroCastLight!: THREE.PointLight;
   private combatVfx!: CombatVfxManager;
@@ -444,33 +527,67 @@ export class ThreePixelWorldRenderer {
   private bloomPass?: UnrealBloomPass;
   private bokehPass?: BokehPass;
   private outputPass?: OutputPass;
+  private vfxPools!: VfxPoolManager;
+  private graphicsSettings: GraphicsSettings;
+  private graphicsParams: GraphicsEngineParams;
+  private fpsLastWallMs = 0;
+  private fpsAccumMs = 0;
+  private fpsFrameCount = 0;
+  private currentFps = 60;
+  private resizeObserver?: ResizeObserver;
+  private cachedContainerW = 960;
+  private cachedContainerH = 576;
+  private resizeDirty = true;
+  private scratchIds = new Set<string>();
+  private scratchNearbyEnemies: Array<{ e: EnemyEntity; ex: number; ez: number; distSq: number }> = [];
+  private cachedOpenedChestsLen = -1;
+  private cachedOpenedChestsLast = '';
+  private cachedOpenedChestSet = new Set<string>();
 
-  constructor(container: HTMLElement, map: WorldMapData, initialSimX: number, initialSimY: number) {
+  constructor(
+    container: HTMLElement,
+    map: WorldMapData,
+    initialSimX: number,
+    initialSimY: number,
+    initialGraphics?: GraphicsSettings
+  ) {
     this.container = container;
     this.overworldMap = map;
     this.map = map;
-    this.isSoftwareGl = detectSoftwareWebGL();
+    this.graphicsSettings = initialGraphics ?? loadGraphicsSettings();
+    this.graphicsParams = deriveGraphicsEngineParams(this.graphicsSettings);
+    setProceduralTextureMaxSize(this.graphicsParams.textureMaxSize);
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      antialias: this.graphicsParams.preset !== 'low',
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.95;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.setPixelRatio(this.graphicsParams.pixelRatio);
+    this.renderer.shadowMap.enabled = this.graphicsParams.shadowsEnabled;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
     this.renderer.domElement.style.imageRendering = 'auto';
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleWebglContextLost);
 
     setTextureMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
 
     const rect = container.getBoundingClientRect();
     const w = Math.max(320, Math.floor(rect.width || 960));
     const h = Math.max(200, Math.floor(rect.height || 576));
+    this.cachedContainerW = w;
+    this.cachedContainerH = h;
+    this.resizeDirty = false;
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.resizeDirty = true;
+      });
+      this.resizeObserver.observe(container);
+    }
     this.renderer.setSize(w, h, false);
     container.appendChild(this.renderer.domElement);
 
@@ -507,8 +624,11 @@ export class ThreePixelWorldRenderer {
     this.scene.add(this.hemiLight);
 
     this.keyLight = new THREE.DirectionalLight(0xfff1d6, 0.92);
-    this.keyLight.castShadow = !this.isSoftwareGl;
-    this.keyLight.shadow.mapSize.set(2048, 2048);
+    this.keyLight.castShadow = this.graphicsParams.shadowsEnabled;
+    this.keyLight.shadow.mapSize.set(
+      this.graphicsParams.shadowMapSize,
+      this.graphicsParams.shadowMapSize
+    );
     this.keyLight.shadow.camera.near = 2;
     this.keyLight.shadow.camera.far = 75;
     const d = 26;
@@ -526,7 +646,7 @@ export class ThreePixelWorldRenderer {
     this.scene.add(this.rimLight);
 
     // Pooled dynamic point lights for nearby village lanterns, dungeon torches, chests, portals & bosses
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < POINT_LIGHT_POOL_SIZE; i++) {
       const pl = new THREE.PointLight(0xffb74d, 0, 18, 1.6);
       pl.visible = false;
       this.scene.add(pl);
@@ -547,6 +667,7 @@ export class ThreePixelWorldRenderer {
     this.scene.add(this.spellFlashLight);
 
     this.combatVfx = new CombatVfxManager(this.scene);
+    this.vfxPools = new VfxPoolManager(this.scene);
 
     // Warm Adventurer Lantern aura (gentle in daylight overworld, bright inside dark dungeons)
     this.flashlight = new THREE.SpotLight(0xffe0a3, 0.2, 34, Math.PI / 3.4, 0.72, 1.3);
@@ -558,10 +679,12 @@ export class ThreePixelWorldRenderer {
     this.flashlight.target = this.flashlightTarget;
 
     // Continuous Organic Open-World Terrain, Infinite Ocean, Mirror Lakes, Waterfalls & Sky Aurora
+    this.overworldPropsGroup = new THREE.Group();
+    this.scene.add(this.overworldPropsGroup);
     this.initOverworldContinuousTerrain();
     this.initTerrainLayers();
-    this.initStaticWorldObjects();
-    this.initNpcs();
+    this.indexWorldStaticObjects();
+    this.initNpcs(initialSimX, initialSimY);
     this.initAmbientParticles();
     this.initDynamicParticles();
 
@@ -637,25 +760,132 @@ export class ThreePixelWorldRenderer {
 
     this.snapCameraTo(initialSimX, initialSimY);
 
-    if (!this.isSoftwareGl) {
-      this.composer = new EffectComposer(this.renderer);
-      this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-      this.composer.setSize(w, h);
-      this.renderPass = new RenderPass(this.scene, this.camera);
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.25, 0.35, 0.9);
-      this.bokehPass = new BokehPass(this.scene, this.camera, {
-        focus: 9.5,
-        aspect: w / h,
-        aperture: 0.000024,
-        maxblur: 0.0022,
-      });
-      this.outputPass = new OutputPass();
-      this.composer.addPass(this.renderPass);
-      this.composer.addPass(this.bloomPass);
-      this.composer.addPass(this.bokehPass);
-      this.composer.addPass(this.outputPass);
-      this.renderer.compile(this.scene, this.camera);
+    if (this.graphicsParams.bloomEnabled) {
+      this.ensureComposer(w, h);
     }
+    this.applyGraphicsSettings(this.graphicsSettings);
+  }
+
+  private ensureComposer(w: number, h: number) {
+    if (this.composer) return;
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.setPixelRatio(this.graphicsParams.pixelRatio);
+    this.composer.setSize(w, h);
+    this.renderPass = new RenderPass(this.scene, this.camera);
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(128, Math.floor(w * 0.5)), Math.max(128, Math.floor(h * 0.5))),
+      this.graphicsParams.preset === 'medium' ? 0.18 : 0.25,
+      0.35,
+      0.9
+    );
+    this.bokehPass = new BokehPass(this.scene, this.camera, {
+      focus: 9.5,
+      aspect: w / h,
+      aperture: 0.000024,
+      maxblur: 0.0022,
+    });
+    this.bokehPass.enabled = this.graphicsParams.bokehEnabled;
+    this.outputPass = new OutputPass();
+    this.composer.addPass(this.renderPass);
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(this.bokehPass);
+    this.composer.addPass(this.outputPass);
+    this.renderer.compile(this.scene, this.camera);
+  }
+
+  public applyGraphicsSettings(settings: GraphicsSettings) {
+    const prev = this.graphicsParams;
+    const next = deriveGraphicsEngineParams(settings);
+    this.graphicsSettings = settings;
+    this.graphicsParams = next;
+
+    setProceduralTextureMaxSize(next.textureMaxSize);
+
+    if (this.resizeDirty) {
+      const rect = this.container.getBoundingClientRect();
+      this.cachedContainerW = Math.max(320, Math.floor(rect.width || 960));
+      this.cachedContainerH = Math.max(200, Math.floor(rect.height || 576));
+      this.resizeDirty = false;
+    }
+    const w = this.cachedContainerW;
+    const h = this.cachedContainerH;
+
+    if (next.bloomEnabled) {
+      this.ensureComposer(w, h);
+      if (this.bloomPass) {
+        this.bloomPass.setSize(Math.max(128, Math.floor(w * 0.5)), Math.max(128, Math.floor(h * 0.5)));
+        this.bloomPass.strength = next.preset === 'medium' ? 0.18 : 0.25;
+      }
+      if (this.bokehPass) {
+        this.bokehPass.enabled = next.bokehEnabled;
+      }
+    }
+
+    this.renderer.setPixelRatio(next.pixelRatio);
+
+    const shadowsOn = next.shadowsEnabled;
+    this.renderer.shadowMap.enabled = shadowsOn;
+    this.renderer.shadowMap.autoUpdate = true;
+    this.keyLight.castShadow = shadowsOn;
+    if (this.keyLight.shadow.mapSize.width !== next.shadowMapSize) {
+      this.keyLight.shadow.mapSize.set(next.shadowMapSize, next.shadowMapSize);
+      this.keyLight.shadow.map?.dispose();
+      this.keyLight.shadow.map = null;
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+
+    if (Math.abs(this.camera.far - 285) > 1) {
+      this.camera.far = 285;
+      this.camera.updateProjectionMatrix();
+    }
+
+    if (this.composer && next.bloomEnabled) {
+      this.composer.setPixelRatio(next.pixelRatio);
+      this.composer.setSize(w, h);
+    }
+    if (this.bokehPass) {
+      this.bokehPass.enabled = next.bokehEnabled;
+    }
+
+    if (this.ambientPoints) {
+      this.ambientPoints.visible = next.particleDensity > 0;
+      const activeAmb = Math.max(0, Math.floor(this.ambientSeeds.length * next.particleDensity));
+      this.ambientPoints.geometry.setDrawRange(0, activeAmb);
+    }
+    if (this.sparkPool) {
+      this.sparkPool.points.visible = next.particleDensity > 0;
+    }
+    if (this.frostPool) {
+      this.frostPool.points.visible = next.particleDensity > 0;
+    }
+
+    if (
+      prev.vegetationEnabled !== next.vegetationEnabled ||
+      prev.farVegetationEnabled !== next.farVegetationEnabled
+    ) {
+      for (const chunk of this.worldChunks.values()) {
+        for (const vm of chunk.vegMeshes) {
+          vm.visible = next.vegetationEnabled;
+        }
+      }
+      if (this.activeDungeonId !== null) {
+        this.lastCamTx = -9999;
+        this.lastCamTy = -9999;
+      }
+    }
+  }
+
+  public getFps(): number {
+    return this.currentFps;
+  }
+
+  private safeDisposeSpriteMap(sprite: THREE.Sprite | undefined | null) {
+    if (!sprite) return;
+    const mat = sprite.material as THREE.SpriteMaterial;
+    if (mat.map && !mat.map.userData?.isCachedBadge) {
+      mat.map.dispose();
+    }
+    mat.dispose();
   }
 
   private initOverworldContinuousTerrain() {
@@ -727,7 +957,12 @@ export class ThreePixelWorldRenderer {
     );
     nearGeo.rotateX(-Math.PI / 2);
     const nearCount = nearGeo.attributes.position.count;
-    nearGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(nearCount * 3), 3));
+    const nearPosAttr = nearGeo.attributes.position as THREE.BufferAttribute;
+    nearPosAttr.setUsage(THREE.DynamicDrawUsage);
+    (nearGeo.attributes.normal as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
+    const nearColAttr = new THREE.BufferAttribute(new Float32Array(nearCount * 3), 3);
+    nearColAttr.setUsage(THREE.DynamicDrawUsage);
+    nearGeo.setAttribute('color', nearColAttr);
     this.terrainNearMesh = new THREE.Mesh(nearGeo, terrainMat);
     this.terrainNearMesh.receiveShadow = true;
     this.overworldTerrainGroup.add(this.terrainNearMesh);
@@ -740,7 +975,12 @@ export class ThreePixelWorldRenderer {
     );
     farGeo.rotateX(-Math.PI / 2);
     const farCount = farGeo.attributes.position.count;
-    farGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(farCount * 3), 3));
+    const farPosAttr = farGeo.attributes.position as THREE.BufferAttribute;
+    farPosAttr.setUsage(THREE.DynamicDrawUsage);
+    (farGeo.attributes.normal as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
+    const farColAttr = new THREE.BufferAttribute(new Float32Array(farCount * 3), 3);
+    farColAttr.setUsage(THREE.DynamicDrawUsage);
+    farGeo.setAttribute('color', farColAttr);
     this.terrainFarMesh = new THREE.Mesh(farGeo, terrainMat);
     this.terrainFarMesh.receiveShadow = false;
     this.overworldTerrainGroup.add(this.terrainFarMesh);
@@ -926,165 +1166,135 @@ export class ThreePixelWorldRenderer {
     this.overworldTerrainGroup.add(this.auroraMesh);
   }
 
-  private computeTerrainVertexColor(wx: number, wz: number, elev: number, out: THREE.Color) {
-    const fx = wx * 0.5;
-    const fy = wz * 0.5;
-
-    // 1. Coastal sandy beach transition near ocean water line (authored in sRGB, converted to linear)
-    if (elev < OCEAN_WATER_Y + 0.52) {
-      const t = THREE.MathUtils.clamp((elev - (OCEAN_WATER_Y - 0.35)) / 0.87, 0, 1);
-      out
-        .setRGB(
-          THREE.MathUtils.lerp(0.14, 0.78, t),
-          THREE.MathUtils.lerp(0.28, 0.68, t),
-          THREE.MathUtils.lerp(0.32, 0.44, t)
-        )
-        .convertSRGBToLinear();
-      return;
-    }
-
-    const w = getBiomeWeights(fx, fy);
-    // Rich, saturated 8-biome palette (sRGB -> converted to linear for PBR so terrain never washes out)
-    let r =
-      w.meadows * 0.24 +
-      w.forest * 0.14 +
-      w.lakes * 0.20 +
-      w.canyon * 0.66 +
-      w.crystals * 0.26 +
-      w.tundra * 0.76 +
-      w.volcanic * 0.22 +
-      w.abyss * 0.18;
-    let g =
-      w.meadows * 0.58 +
-      w.forest * 0.41 +
-      w.lakes * 0.54 +
-      w.canyon * 0.40 +
-      w.crystals * 0.20 +
-      w.tundra * 0.84 +
-      w.volcanic * 0.14 +
-      w.abyss * 0.09;
-    let b =
-      w.meadows * 0.21 +
-      w.forest * 0.19 +
-      w.lakes * 0.32 +
-      w.canyon * 0.24 +
-      w.crystals * 0.44 +
-      w.tundra * 0.93 +
-      w.volcanic * 0.13 +
-      w.abyss * 0.16;
-
-    // High snowy alpine highlights on tall peaks
-    if (elev > 7.5 && w.volcanic + w.abyss < 0.45) {
-      const snowT = THREE.MathUtils.clamp((elev - 7.5) / 5.0, 0, 0.82);
-      r = THREE.MathUtils.lerp(r, 0.84, snowT);
-      g = THREE.MathUtils.lerp(g, 0.90, snowT);
-      b = THREE.MathUtils.lerp(b, 0.96, snowT);
-    }
-
-    // Volcanic crater glowing ember rim
-    for (let i = 0; i < VOLCANO_CRATERS.length; i++) {
-      const vc = VOLCANO_CRATERS[i];
-      const d = Math.hypot(fx - vc.cx, fy - vc.cy);
-      if (d < vc.innerR * 1.08) {
-        const glow = THREE.MathUtils.clamp(1 - d / (vc.innerR * 1.08), 0, 1);
-        r = THREE.MathUtils.lerp(r, 0.86, glow * 0.8);
-        g = THREE.MathUtils.lerp(g, 0.26, glow * 0.75);
-        b = THREE.MathUtils.lerp(b, 0.06, glow * 0.8);
+  private computeGridTerrainNormals(
+    posArr: Float32Array,
+    normArr: Float32Array,
+    segs: number,
+    size: number
+  ) {
+    const stride = segs + 1;
+    const step = size / segs;
+    for (let iz = 0; iz <= segs; iz++) {
+      const izPrev = iz > 0 ? iz - 1 : 0;
+      const izNext = iz < segs ? iz + 1 : segs;
+      const dzSpan = (izNext - izPrev) * step;
+      const rowOff = iz * stride;
+      const rowPrev = izPrev * stride;
+      const rowNext = izNext * stride;
+      for (let ix = 0; ix <= segs; ix++) {
+        const ixPrev = ix > 0 ? ix - 1 : 0;
+        const ixNext = ix < segs ? ix + 1 : segs;
+        const dxSpan = (ixNext - ixPrev) * step;
+        const hL = posArr[(rowOff + ixPrev) * 3 + 1];
+        const hR = posArr[(rowOff + ixNext) * 3 + 1];
+        const hU = posArr[(rowPrev + ix) * 3 + 1];
+        const hD = posArr[(rowNext + ix) * 3 + 1];
+        const nx = (hL - hR) / dxSpan;
+        const nz = (hU - hD) / dzSpan;
+        const invLen = 1 / Math.hypot(nx, 1, nz);
+        const o3 = (rowOff + ix) * 3;
+        normArr[o3] = nx * invLen;
+        normArr[o3 + 1] = invLen;
+        normArr[o3 + 2] = nz * invLen;
       }
     }
-
-    // Warm cobble/dirt roads & Safe City stone plazas
-    const roadProx = getRoadProximityAtTile(fx, fy);
-    const inSafeCity = Boolean(getSafeCityAt(Math.floor(fx), Math.floor(fy)));
-    if (roadProx > 0.76 || inSafeCity) {
-      const rt = inSafeCity ? 0.65 : THREE.MathUtils.clamp((roadProx - 0.76) * 4.2, 0, 0.82);
-      r = THREE.MathUtils.lerp(r, 0.50, rt);
-      g = THREE.MathUtils.lerp(g, 0.42, rt);
-      b = THREE.MathUtils.lerp(b, 0.31, rt);
-    }
-
-    out.setRGB(r, g, b).convertSRGBToLinear();
   }
 
   private updateOverworldTerrainWindow(centerWx: number, centerWz: number) {
     if (this.activeDungeonId !== null) return;
 
-    const nearSnapX = Math.round(centerWx / 4) * 4;
-    const nearSnapZ = Math.round(centerWz / 4) * 4;
+    const nearSnapX = Math.round(centerWx / 6) * 6;
+    const nearSnapZ = Math.round(centerWz / 6) * 6;
+    let nearUpdated = false;
 
     if (nearSnapX !== this.lastNearSnapX || nearSnapZ !== this.lastNearSnapZ) {
+      nearUpdated = true;
       this.lastNearSnapX = nearSnapX;
       this.lastNearSnapZ = nearSnapZ;
       this.terrainNearMesh.position.set(nearSnapX, 0, nearSnapZ);
 
       const geo = this.terrainNearMesh.geometry;
       const posAttr = geo.attributes.position as THREE.BufferAttribute;
+      const normAttr = geo.attributes.normal as THREE.BufferAttribute;
       const colAttr = geo.attributes.color as THREE.BufferAttribute;
+      const posArr = posAttr.array as Float32Array;
+      const normArr = normAttr.array as Float32Array;
+      const colArr = colAttr.array as Float32Array;
       const count = posAttr.count;
       for (let i = 0; i < count; i++) {
-        const lx = posAttr.getX(i);
-        const lz = posAttr.getZ(i);
-        const wx = nearSnapX + lx;
-        const wz = nearSnapZ + lz;
-        const y = getTerrainHeight(wx, wz);
-        posAttr.setY(i, y);
-        this.computeTerrainVertexColor(wx, wz, y, _color);
-        colAttr.setXYZ(i, _color.r, _color.g, _color.b);
+        const i3 = i * 3;
+        const wx = nearSnapX + posArr[i3];
+        const wz = nearSnapZ + posArr[i3 + 2];
+        const y = sampleTerrainHeightAndLinearRgb(wx, wz, _terrainRgb);
+        posArr[i3 + 1] = y;
+        colArr[i3] = _terrainRgb[0];
+        colArr[i3 + 1] = _terrainRgb[1];
+        colArr[i3 + 2] = _terrainRgb[2];
       }
+      this.computeGridTerrainNormals(posArr, normArr, TERRAIN_NEAR_SEGS, TERRAIN_NEAR_SIZE);
       posAttr.needsUpdate = true;
+      normAttr.needsUpdate = true;
       colAttr.needsUpdate = true;
-      geo.computeVertexNormals();
     }
 
     const farSnapX = Math.round(centerWx / 20) * 20;
     const farSnapZ = Math.round(centerWz / 20) * 20;
-    if (farSnapX !== this.lastFarSnapX || farSnapZ !== this.lastFarSnapZ) {
+    const isInitialFar = this.lastFarSnapX === -99999;
+    if (
+      (farSnapX !== this.lastFarSnapX || farSnapZ !== this.lastFarSnapZ) &&
+      (!nearUpdated || isInitialFar)
+    ) {
       this.lastFarSnapX = farSnapX;
       this.lastFarSnapZ = farSnapZ;
       this.terrainFarMesh.position.set(farSnapX, 0, farSnapZ);
 
       const geo = this.terrainFarMesh.geometry;
       const posAttr = geo.attributes.position as THREE.BufferAttribute;
+      const normAttr = geo.attributes.normal as THREE.BufferAttribute;
       const colAttr = geo.attributes.color as THREE.BufferAttribute;
+      const posArr = posAttr.array as Float32Array;
+      const normArr = normAttr.array as Float32Array;
+      const colArr = colAttr.array as Float32Array;
       const halfNear = TERRAIN_NEAR_SIZE * 0.49;
       const count = posAttr.count;
       for (let i = 0; i < count; i++) {
-        const lx = posAttr.getX(i);
-        const lz = posAttr.getZ(i);
-        const wx = farSnapX + lx;
-        const wz = farSnapZ + lz;
-        const rawY = getTerrainHeight(wx, wz);
+        const i3 = i * 3;
+        const wx = farSnapX + posArr[i3];
+        const wz = farSnapZ + posArr[i3 + 2];
+        const rawY = sampleTerrainHeightAndLinearRgb(wx, wz, _terrainRgb);
         const insideNear =
           Math.abs(wx - this.lastNearSnapX) < halfNear &&
           Math.abs(wz - this.lastNearSnapZ) < halfNear;
-        posAttr.setY(i, rawY - (insideNear ? 1.4 : 0.14));
-        this.computeTerrainVertexColor(wx, wz, rawY, _color);
-        colAttr.setXYZ(i, _color.r, _color.g, _color.b);
+        posArr[i3 + 1] = rawY - (insideNear ? 1.4 : 0.14);
+        colArr[i3] = _terrainRgb[0];
+        colArr[i3 + 1] = _terrainRgb[1];
+        colArr[i3 + 2] = _terrainRgb[2];
       }
+      this.computeGridTerrainNormals(posArr, normArr, TERRAIN_FAR_SEGS, TERRAIN_FAR_SIZE);
       posAttr.needsUpdate = true;
+      normAttr.needsUpdate = true;
       colAttr.needsUpdate = true;
-      geo.computeVertexNormals();
     }
   }
 
   private initTerrainLayers() {
-    // Deep terrace box height prevents floating seams on sloped elevation hills
-    const tileGeo = new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS, 4.4, SIM_TILE_WORLD_UNITS);
-    const fluidGeo = new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS, 0.24, SIM_TILE_WORLD_UNITS);
-    const wallGeo = new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS, 2.65, SIM_TILE_WORLD_UNITS);
-    const wallCapGeo = new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS * 1.08, 0.22, SIM_TILE_WORLD_UNITS * 1.08);
-    const mountainBaseGeo = new THREE.ConeGeometry(1.58, 3.9, 10);
-    const mountainPeakGeo = new THREE.ConeGeometry(0.92, 2.4, 8);
-    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.29, 1.7, 12);
-    const oakCrownGeo = new THREE.DodecahedronGeometry(1.02, 1);
-    const oakCrownSubGeo = new THREE.DodecahedronGeometry(0.7, 1);
-    const pineLowerGeo = new THREE.ConeGeometry(1.04, 1.4, 12);
-    const pineMidGeo = new THREE.ConeGeometry(0.84, 1.25, 12);
-    const pineTopGeo = new THREE.ConeGeometry(0.58, 1.05, 12);
-    const bushGeo = new THREE.DodecahedronGeometry(0.56, 1);
-    const flowerGeo = new THREE.CylinderGeometry(0.22, 0.08, 0.24, 8);
-    const rockGeo = new THREE.DodecahedronGeometry(0.45, 1);
-    const grassTuftGeo = new THREE.ConeGeometry(0.16, 0.42, 6);
+    // Deep terrace box height prevents floating seams on sloped elevation hills (used inside Dungeons)
+    const tileGeo = getCachedGeometry('tile_box', () => new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS, 4.4, SIM_TILE_WORLD_UNITS));
+    const fluidGeo = getCachedGeometry('tile_fluid', () => new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS, 0.24, SIM_TILE_WORLD_UNITS));
+    const wallGeo = getCachedGeometry('tile_wall', () => new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS, 2.65, SIM_TILE_WORLD_UNITS));
+    const wallCapGeo = getCachedGeometry('tile_wallCap', () => new THREE.BoxGeometry(SIM_TILE_WORLD_UNITS * 1.08, 0.22, SIM_TILE_WORLD_UNITS * 1.08));
+    const mountainBaseGeo = getCachedGeometry('tile_mtnBase', () => new THREE.ConeGeometry(1.58, 3.9, 10));
+    const mountainPeakGeo = getCachedGeometry('tile_mtnPeak', () => new THREE.ConeGeometry(0.92, 2.4, 8));
+    const trunkGeo = getCachedGeometry('tile_trunk', () => new THREE.CylinderGeometry(0.18, 0.29, 1.7, 12));
+    const oakCrownGeo = getCachedGeometry('tile_oakCrown', () => new THREE.DodecahedronGeometry(1.02, 1));
+    const oakCrownSubGeo = getCachedGeometry('tile_oakCrownSub', () => new THREE.DodecahedronGeometry(0.7, 1));
+    const pineLowerGeo = getCachedGeometry('tile_pineLower', () => new THREE.ConeGeometry(1.04, 1.4, 12));
+    const pineMidGeo = getCachedGeometry('tile_pineMid', () => new THREE.ConeGeometry(0.84, 1.25, 12));
+    const pineTopGeo = getCachedGeometry('tile_pineTop', () => new THREE.ConeGeometry(0.58, 1.05, 12));
+    const bushGeo = getCachedGeometry('tile_bush', () => new THREE.DodecahedronGeometry(0.56, 1));
+    const flowerGeo = getCachedGeometry('tile_flower', () => new THREE.CylinderGeometry(0.22, 0.08, 0.24, 8));
+    const rockGeo = getCachedGeometry('tile_rock', () => new THREE.DodecahedronGeometry(0.45, 1));
+    const grassTuftGeo = getCachedGeometry('tile_grassTuft', () => new THREE.ConeGeometry(0.16, 0.42, 6));
 
     const makeTileInst = (
       name: string,
@@ -1113,31 +1323,44 @@ export class ThreePixelWorldRenderer {
         envMapIntensity?: number;
       } = {}
     ) => {
-      const pbr = getTerrainPbrTextures(texKind);
-      if (texKind === 'water') {
+      const mat = getCachedMaterial(`terrain_mat_${name}`, () => {
+        const pbr = getTerrainPbrTextures(texKind);
+        if (texKind === 'water') {
+          this.waterPbrMaps = { map: pbr.map, bumpMap: pbr.bumpMap };
+        } else if (texKind === 'lava') {
+          this.lavaPbrMaps = { map: pbr.map, bumpMap: pbr.bumpMap };
+        }
+        return new THREE.MeshStandardMaterial({
+          color: opts.color ?? 0xffffff,
+          map: pbr.map,
+          bumpMap: pbr.bumpMap,
+          bumpScale: opts.bumpScale ?? 0.055,
+          roughnessMap: pbr.roughnessMap,
+          roughness: opts.roughness ?? 0.92,
+          metalness: opts.metalness ?? 0.05,
+          envMapIntensity: opts.envMapIntensity ?? 1.0,
+          emissive:
+            opts.emissive !== undefined
+              ? new THREE.Color(opts.emissive)
+              : new THREE.Color(0x000000),
+          emissiveIntensity: opts.emissiveIntensity ?? 0,
+          transparent: opts.transparent ?? false,
+          opacity: opts.opacity ?? 1,
+        });
+      });
+      if (texKind === 'water' && !this.waterPbrMaps) {
+        const pbr = getTerrainPbrTextures('water');
         this.waterPbrMaps = { map: pbr.map, bumpMap: pbr.bumpMap };
-      } else if (texKind === 'lava') {
+      } else if (texKind === 'lava' && !this.lavaPbrMaps) {
+        const pbr = getTerrainPbrTextures('lava');
         this.lavaPbrMaps = { map: pbr.map, bumpMap: pbr.bumpMap };
       }
-      const mat = new THREE.MeshStandardMaterial({
-        color: opts.color ?? 0xffffff,
-        map: pbr.map,
-        bumpMap: pbr.bumpMap,
-        bumpScale: opts.bumpScale ?? 0.055,
-        roughnessMap: pbr.roughnessMap,
-        roughness: opts.roughness ?? 0.92,
-        metalness: opts.metalness ?? 0.05,
-        envMapIntensity: opts.envMapIntensity ?? 1.0,
-        emissive:
-          opts.emissive !== undefined
-            ? new THREE.Color(opts.emissive)
-            : new THREE.Color(0x000000),
-        emissiveIntensity: opts.emissiveIntensity ?? 0,
-        transparent: opts.transparent ?? false,
-        opacity: opts.opacity ?? 1,
-      });
+      if (name === 'lava') {
+        this.sharedLavaMat = mat as THREE.MeshStandardMaterial;
+      }
       const inst = new THREE.InstancedMesh(geo, mat, MAX_TILE_INSTANCES);
       inst.count = 0;
+      inst.visible = false; // Dungeon-only until entering a dungeon
       inst.frustumCulled = false;
       inst.receiveShadow = true;
       inst.castShadow = opts.castShadow ?? false;
@@ -1174,73 +1397,91 @@ export class ThreePixelWorldRenderer {
     });
     makeTileInst('wall', wallGeo, 'wall', { roughness: 0.86, castShadow: true, bumpScale: 0.06 });
 
-    const wallPbr = getTerrainPbrTextures('wall');
-    const wallCapMat = new THREE.MeshStandardMaterial({
-      color: 0xd8c8ae,
-      map: wallPbr.map,
-      bumpMap: wallPbr.bumpMap,
-      bumpScale: 0.04,
-      roughnessMap: wallPbr.roughnessMap,
-      roughness: 0.82,
-      metalness: 0.08,
+    const wallCapMat = getCachedMaterial('terrain_mat_wallCap', () => {
+      const wallPbr = getTerrainPbrTextures('wall');
+      return new THREE.MeshStandardMaterial({
+        color: 0xd8c8ae,
+        map: wallPbr.map,
+        bumpMap: wallPbr.bumpMap,
+        bumpScale: 0.04,
+        roughnessMap: wallPbr.roughnessMap,
+        roughness: 0.82,
+        metalness: 0.08,
+      });
     });
 
-    const mountainPbr = getTerrainPbrTextures('mountain');
-    const mountainBaseMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: mountainPbr.map,
-      bumpMap: mountainPbr.bumpMap,
-      bumpScale: 0.075,
-      roughnessMap: mountainPbr.roughnessMap,
-      roughness: 0.88,
-      metalness: 0.06,
+    const mountainBaseMat = getCachedMaterial('terrain_mat_mtnBase', () => {
+      const mountainPbr = getTerrainPbrTextures('mountain');
+      return new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: mountainPbr.map,
+        bumpMap: mountainPbr.bumpMap,
+        bumpScale: 0.075,
+        roughnessMap: mountainPbr.roughnessMap,
+        roughness: 0.88,
+        metalness: 0.06,
+      });
     });
-    const mountainPeakMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: mountainPbr.map,
-      bumpMap: mountainPbr.bumpMap,
-      bumpScale: 0.055,
-      roughness: 0.78,
-      metalness: 0.08,
-    });
-
-    const ruinPbr = getTerrainPbrTextures('ruin');
-    const rockMat = new THREE.MeshStandardMaterial({
-      color: 0xc4ccd8,
-      map: ruinPbr.map,
-      bumpMap: ruinPbr.bumpMap,
-      bumpScale: 0.05,
-      roughness: 0.85,
-      metalness: 0.06,
+    const mountainPeakMat = getCachedMaterial('terrain_mat_mtnPeak', () => {
+      const mountainPbr = getTerrainPbrTextures('mountain');
+      return new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: mountainPbr.map,
+        bumpMap: mountainPbr.bumpMap,
+        bumpScale: 0.055,
+        roughness: 0.78,
+        metalness: 0.08,
+      });
     });
 
-    // Stylized hand-painted Torchlight II bark & rich multi-toned foliage
-    const barkPbr = getBarkPbrTextures();
-    const barkMat = new THREE.MeshStandardMaterial({
-      map: barkPbr.map,
-      bumpMap: barkPbr.bumpMap,
-      bumpScale: 0.05,
-      roughness: 0.88,
-      metalness: 0.02,
+    const rockMat = getCachedMaterial('terrain_mat_rock', () => {
+      const ruinPbr = getTerrainPbrTextures('ruin');
+      return new THREE.MeshStandardMaterial({
+        color: 0xc4ccd8,
+        map: ruinPbr.map,
+        bumpMap: ruinPbr.bumpMap,
+        bumpScale: 0.05,
+        roughness: 0.85,
+        metalness: 0.06,
+      });
     });
-    const oakLeavesMat = new THREE.MeshStandardMaterial({
-      map: getPixelLeavesTexture('#2e5c2c', '#4a8a3d', '#72b853'),
-      roughness: 0.78,
+
+    const barkMat = getCachedMaterial('terrain_mat_bark', () => {
+      const barkPbr = getBarkPbrTextures();
+      return new THREE.MeshStandardMaterial({
+        map: barkPbr.map,
+        bumpMap: barkPbr.bumpMap,
+        bumpScale: 0.05,
+        roughness: 0.88,
+        metalness: 0.02,
+      });
     });
-    const pineLeavesMat = new THREE.MeshStandardMaterial({
-      map: getPixelLeavesTexture('#1b4d3e', '#2c6e58', '#48967a'),
-      roughness: 0.78,
-    });
-    const grassTuftMat = new THREE.MeshStandardMaterial({
-      map: getPixelLeavesTexture('#3b7032', '#5ca146', '#87c95e'),
-      roughness: 0.82,
-    });
-    const flowerMat = new THREE.MeshStandardMaterial({
-      color: 0xfde047,
-      emissive: 0xd97706,
-      emissiveIntensity: 0.42,
-      roughness: 0.55,
-    });
+    const oakLeavesMat = getCachedMaterial('terrain_mat_oakLeaves', () =>
+      new THREE.MeshStandardMaterial({
+        map: getPixelLeavesTexture('#2e5c2c', '#4a8a3d', '#72b853'),
+        roughness: 0.78,
+      })
+    );
+    const pineLeavesMat = getCachedMaterial('terrain_mat_pineLeaves', () =>
+      new THREE.MeshStandardMaterial({
+        map: getPixelLeavesTexture('#1b4d3e', '#2c6e58', '#48967a'),
+        roughness: 0.78,
+      })
+    );
+    const grassTuftMat = getCachedMaterial('terrain_mat_grassTuft', () =>
+      new THREE.MeshStandardMaterial({
+        map: getPixelLeavesTexture('#3b7032', '#5ca146', '#87c95e'),
+        roughness: 0.82,
+      })
+    );
+    const flowerMat = getCachedMaterial('terrain_mat_flower', () =>
+      new THREE.MeshStandardMaterial({
+        color: 0xfde047,
+        emissive: 0xd97706,
+        emissiveIntensity: 0.42,
+        roughness: 0.55,
+      })
+    );
 
     const addCustomInst = (
       name: string,
@@ -1251,6 +1492,7 @@ export class ThreePixelWorldRenderer {
     ) => {
       const inst = new THREE.InstancedMesh(geo, mat, maxCount);
       inst.count = 0;
+      inst.visible = false;
       inst.frustumCulled = false;
       inst.receiveShadow = true;
       inst.castShadow = castShadow;
@@ -1259,167 +1501,141 @@ export class ThreePixelWorldRenderer {
       return inst;
     };
 
-    addCustomInst('wallCap', wallCapGeo, wallCapMat, true);
+    addCustomInst('wallCap', wallCapGeo, wallCapMat, false);
     addCustomInst('mountainBase', mountainBaseGeo, mountainBaseMat, true);
     addCustomInst('mountainPeak', mountainPeakGeo, mountainPeakMat, true);
-    addCustomInst('treeTrunk', trunkGeo, barkMat, true);
-    addCustomInst('oakCrown', oakCrownGeo, oakLeavesMat, true);
-    addCustomInst('oakCrownSub', oakCrownSubGeo, oakLeavesMat, true);
-    addCustomInst('pineLower', pineLowerGeo, pineLeavesMat, true);
-    addCustomInst('pineMid', pineMidGeo, pineLeavesMat, true);
-    addCustomInst('pineTop', pineTopGeo, pineLeavesMat, true);
+    addCustomInst('treeTrunk', trunkGeo, barkMat, false);
+    addCustomInst('oakCrown', oakCrownGeo, oakLeavesMat, false);
+    addCustomInst('oakCrownSub', oakCrownSubGeo, oakLeavesMat, false);
+    addCustomInst('pineLower', pineLowerGeo, pineLeavesMat, false);
+    addCustomInst('pineMid', pineMidGeo, pineLeavesMat, false);
+    addCustomInst('pineTop', pineTopGeo, pineLeavesMat, false);
     addCustomInst('bush', bushGeo, oakLeavesMat, false, MAX_VEG_INSTANCES);
     addCustomInst('flower', flowerGeo, flowerMat, false, MAX_VEG_INSTANCES);
-    addCustomInst('rock', rockGeo, rockMat, true, MAX_VEG_INSTANCES);
+    addCustomInst('rock', rockGeo, rockMat, false, MAX_VEG_INSTANCES);
     addCustomInst('grassTuft', grassTuftGeo, grassTuftMat, false, MAX_VEG_INSTANCES);
 
-    // 8-Biome Stylized Landmarks & Props (Mushrooms, Lily Pads, Arcane Crystals, Floating Ruins, Obsidian Spires, Dead Trees)
-    const mushStemGeo = new THREE.CylinderGeometry(0.18, 0.28, 1.35, 10);
-    const mushStemMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.72 });
-    const mushCapGeo = new THREE.SphereGeometry(0.85, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.56);
-    const mushCapMat = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0ea5e9,
-      emissiveIntensity: 0.9,
-      roughness: 0.4,
-    });
-    const lilyPadGeo = new THREE.CylinderGeometry(0.58, 0.58, 0.04, 12);
-    const lilyPadMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.55 });
-    const crystalGeo = new THREE.OctahedronGeometry(0.65, 0);
-    const crystalMat = new THREE.MeshStandardMaterial({
-      color: 0xc084fc,
-      emissive: 0x9333ea,
-      emissiveIntensity: 1.15,
-      roughness: 0.16,
-      metalness: 0.25,
-    });
-    const floatingRockGeo = new THREE.DodecahedronGeometry(1.15, 0);
-    const floatingRuinGeo = new THREE.BoxGeometry(1.9, 0.45, 1.4);
-    const obsidianGeo = new THREE.ConeGeometry(0.75, 3.6, 6);
-    const obsidianMat = new THREE.MeshStandardMaterial({
-      color: 0x1c1420,
-      emissive: 0x450a0a,
-      emissiveIntensity: 0.35,
-      roughness: 0.24,
-      metalness: 0.55,
-    });
-    const deadTreeGeo = new THREE.CylinderGeometry(0.08, 0.24, 2.4, 7);
-    const deadTreeMat = new THREE.MeshStandardMaterial({ color: 0x271e22, roughness: 0.92 });
+    // 8-Biome Stylized Landmarks & Props (cached for chunk instancing too)
+    const mushStemGeo = getCachedGeometry('tile_mushStem', () => new THREE.CylinderGeometry(0.18, 0.28, 1.35, 10));
+    const mushStemMat = getCachedMaterial('terrain_mat_mushStem', () =>
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.72 })
+    );
+    const mushCapGeo = getCachedGeometry(
+      'tile_mushCap',
+      () => new THREE.SphereGeometry(0.85, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.56)
+    );
+    const mushCapMat = getCachedMaterial('terrain_mat_mushCap', () =>
+      new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0ea5e9,
+        emissiveIntensity: 0.9,
+        roughness: 0.4,
+      })
+    );
+    const lilyPadGeo = getCachedGeometry('tile_lilyPad', () => new THREE.CylinderGeometry(0.58, 0.58, 0.04, 12));
+    const lilyPadMat = getCachedMaterial('terrain_mat_lilyPad', () =>
+      new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.55 })
+    );
+    const crystalGeo = getCachedGeometry('tile_crystal', () => new THREE.OctahedronGeometry(0.65, 0));
+    const crystalMat = getCachedMaterial('terrain_mat_crystal', () =>
+      new THREE.MeshStandardMaterial({
+        color: 0xc084fc,
+        emissive: 0x9333ea,
+        emissiveIntensity: 1.15,
+        roughness: 0.16,
+        metalness: 0.25,
+      })
+    );
+    const floatingRockGeo = getCachedGeometry('tile_floatRock', () => new THREE.DodecahedronGeometry(1.15, 0));
+    const floatingRuinGeo = getCachedGeometry('tile_floatRuin', () => new THREE.BoxGeometry(1.9, 0.45, 1.4));
+    const obsidianGeo = getCachedGeometry('tile_obsidian', () => new THREE.ConeGeometry(0.75, 3.6, 6));
+    const obsidianMat = getCachedMaterial('terrain_mat_obsidian', () =>
+      new THREE.MeshStandardMaterial({
+        color: 0x1c1420,
+        emissive: 0x450a0a,
+        emissiveIntensity: 0.35,
+        roughness: 0.24,
+        metalness: 0.55,
+      })
+    );
+    const deadTreeGeo = getCachedGeometry('tile_deadTree', () => new THREE.CylinderGeometry(0.08, 0.24, 2.4, 7));
+    const deadTreeMat = getCachedMaterial('terrain_mat_deadTree', () =>
+      new THREE.MeshStandardMaterial({ color: 0x271e22, roughness: 0.92 })
+    );
 
-    addCustomInst('mushroomStem', mushStemGeo, mushStemMat, true, 1800);
+    addCustomInst('mushroomStem', mushStemGeo, mushStemMat, false, 1800);
     addCustomInst('mushroomCap', mushCapGeo, mushCapMat, false, 1800);
     addCustomInst('lilyPad', lilyPadGeo, lilyPadMat, false, 1200);
-    addCustomInst('crystalCluster', crystalGeo, crystalMat, true, 2400);
+    addCustomInst('crystalCluster', crystalGeo, crystalMat, false, 2400);
     addCustomInst('floatingRock', floatingRockGeo, rockMat, false, 900);
     addCustomInst('floatingRuin', floatingRuinGeo, wallCapMat, false, 900);
-    addCustomInst('obsidianSpire', obsidianGeo, obsidianMat, true, 1600);
-    addCustomInst('deadTree', deadTreeGeo, deadTreeMat, true, 1600);
+    addCustomInst('obsidianSpire', obsidianGeo, obsidianMat, false, 1600);
+    addCustomInst('deadTree', deadTreeGeo, deadTreeMat, false, 1600);
   }
 
-  private initStaticWorldObjects() {
-    const addStaticCulled = (obj: THREE.Object3D, wx: number, wz: number) => {
-      this.staticCulledEntries.push({ obj, wx, wz });
-      this.scene.add(obj);
-    };
+  private getOrCreateChunkBucket(tx: number, ty: number): ChunkStaticBucket {
+    const cx = Math.max(0, Math.min(CHUNK_GRID_W - 1, Math.floor(tx / CHUNK_TILES)));
+    const cy = Math.max(0, Math.min(CHUNK_GRID_H - 1, Math.floor(ty / CHUNK_TILES)));
+    const key = `${cx},${cy}`;
+    let b = this.chunkStaticIndex.get(key);
+    if (!b) {
+      b = {
+        buildings: [],
+        waystones: [],
+        signposts: [],
+        borderGates: [],
+        shrines: [],
+        chests: [],
+        lamps: [],
+        windmills: [],
+      };
+      this.chunkStaticIndex.set(key, b);
+    }
+    return b;
+  }
+
+  /**
+   * Lightweight coordinate bucketing of all world buildings, POIs, chests, lamps and gates.
+   * Zero 3D meshes are constructed here — each chunk builds its own objects on demand!
+   */
+  private indexWorldStaticObjects() {
+    const cityAudit = auditSafeCitiesGuildAndBlacksmith();
+    for (const row of cityAudit) {
+      if (
+        !row.hasBlacksmithBuilding ||
+        !row.hasGuildHallBuilding ||
+        !row.buildingsSeparated ||
+        !row.hasBlacksmithNpc ||
+        !row.hasGuildMasterNpc ||
+        !row.npcsSeparated
+      ) {
+        console.warn('[WorldAudit] City blacksmith/guild separation issue:', row);
+      }
+    }
 
     for (const b of WORLD_BUILDINGS) {
-      const mesh = buildBuildingMesh(b);
-      const wx = (b.tx + b.w * 0.5) * SIM_TILE_WORLD_UNITS;
-      const wz = (b.ty + b.h * 0.5) * SIM_TILE_WORLD_UNITS;
-      const groundY = getGroundHeightAtWorld(wx, wz);
-      mesh.position.y = groundY;
-      addStaticCulled(mesh, wx, wz);
-
-      const doorWx = (b.doorTx + 0.5) * SIM_TILE_WORLD_UNITS;
-      const doorWz =
-        b.doorSide === 'north'
-          ? b.ty * SIM_TILE_WORLD_UNITS - 0.55
-          : (b.ty + b.h) * SIM_TILE_WORLD_UNITS + 0.55;
-      // Porch light + warm interior counter light
-      this.staticLightSources.push({
-        wx: doorWx,
-        wy: groundY + 2.4,
-        wz: doorWz,
-        color: 0xfbbf24,
-        intensity: 2.3,
-        distance: 13,
-      });
-      this.staticLightSources.push({
-        wx,
-        wy: groundY + 2.75,
-        wz,
-        color: 0xffedd5,
-        intensity: 2.4,
-        distance: 15,
-      });
+      this.getOrCreateChunkBucket(Math.floor(b.tx + b.w * 0.5), Math.floor(b.ty + b.h * 0.5)).buildings.push(b);
     }
-
     for (const ws of WORLD_WAYSTONES) {
-      const g = buildWaystoneMesh(ws.tx, ws.ty, ws.name);
-      const wx = (ws.tx + 0.5) * SIM_TILE_WORLD_UNITS;
-      const wz = (ws.ty + 0.5) * SIM_TILE_WORLD_UNITS;
-      const groundY = getGroundHeightAtWorld(wx, wz);
-      g.position.y = groundY;
-      this.waystoneGroups.push({ group: g, wx, wz });
-      addStaticCulled(g, wx, wz);
-      this.staticLightSources.push({
-        wx,
-        wy: groundY + 2.85,
-        wz,
-        color: 0x22d3ee,
-        intensity: 4.2,
-        distance: 20,
-      });
+      this.getOrCreateChunkBucket(ws.tx, ws.ty).waystones.push(ws);
+    }
+    for (const sign of WORLD_SIGNPOSTS) {
+      this.getOrCreateChunkBucket(sign.tx, sign.ty).signposts.push(sign);
+    }
+    for (const gate of WORLD_BORDER_GATES) {
+      this.getOrCreateChunkBucket(gate.tx, gate.ty).borderGates.push(gate);
     }
 
-    // Fast direct lookup over generated world keys (avoids scanning 19.4M tiles at startup!)
-    const generated = createWorldMap();
-
-    for (const key of generated.shrineKeys) {
+    const generatedWorld = createWorldMap();
+    for (const key of generatedWorld.shrineKeys) {
       const [tx, ty] = key.split(',').map(Number);
-      const wx = (tx + 0.5) * SIM_TILE_WORLD_UNITS;
-      const wz = (ty + 0.5) * SIM_TILE_WORLD_UNITS;
-      const groundY = getGroundHeightAtWorld(wx, wz);
-      const { group, crystal } = buildShrineMesh(tx, ty);
-      group.position.y = groundY;
-      this.shrineEntries.set(key, { crystal, wx, wz });
-      addStaticCulled(group, wx, wz);
-      this.staticLightSources.push({
-        wx,
-        wy: groundY + 2.0,
-        wz,
-        color: 0x38bdf8,
-        intensity: 2.8,
-        distance: 15,
-      });
+      this.getOrCreateChunkBucket(tx, ty).shrines.push({ key, tx, ty });
     }
-
-    for (const key of generated.crateKeys) {
+    for (const key of generatedWorld.chestKeys) {
       const [tx, ty] = key.split(',').map(Number);
-      const wx = (tx + 0.5) * SIM_TILE_WORLD_UNITS;
-      const wz = (ty + 0.5) * SIM_TILE_WORLD_UNITS;
-      const m = buildDestructibleMesh(tx, ty);
-      m.position.y = getGroundHeightAtWorld(wx, wz);
-      this.crateMeshes.set(key, { mesh: m, wx, wz });
-      this.scene.add(m);
+      this.getOrCreateChunkBucket(tx, ty).chests.push({ key, tx, ty });
     }
 
-    for (const key of generated.chestKeys) {
-      const [tx, ty] = key.split(',').map(Number);
-      const wx = (tx + 0.5) * SIM_TILE_WORLD_UNITS;
-      const wz = (ty + 0.5) * SIM_TILE_WORLD_UNITS;
-      const groundY = getGroundHeightAtWorld(wx, wz);
-      const closed = buildChestMesh(tx, ty, false);
-      const open = buildChestMesh(tx, ty, true);
-      closed.position.y = groundY;
-      open.position.y = groundY;
-      open.visible = false;
-      this.chestGroups.set(key, { closed, open, wx, wz });
-      this.scene.add(closed);
-      this.scene.add(open);
-    }
-
-    // Place street lamps cleanly inside all 7 Safe Cities using deterministic street offsets
     const lampOffsets: [number, number][] = [
       [4, 4],
       [12, 3],
@@ -1433,27 +1649,13 @@ export class ThreePixelWorldRenderer {
           for (const sy of [-1, 1]) {
             const tx = city.centerTx + ox * sx;
             const ty = city.centerTy + oy * sy;
-            if (this.map.tiles[ty * this.map.width + tx] !== TILE_PATH) continue;
-            const wx = (tx + 0.5) * SIM_TILE_WORLD_UNITS;
-            const wz = (ty + 0.5) * SIM_TILE_WORLD_UNITS;
-            const groundY = getGroundHeightAtWorld(wx, wz);
-            const lamp = buildLampMesh(tx, ty);
-            lamp.position.y = groundY;
-            addStaticCulled(lamp, wx, wz);
-            this.staticLightSources.push({
-              wx,
-              wy: groundY + 2.4,
-              wz,
-              color: 0xfbbf24,
-              intensity: 3.8,
-              distance: 18,
-            });
+            if (this.overworldMap.tiles[ty * this.overworldMap.width + tx] !== TILE_PATH) continue;
+            this.getOrCreateChunkBucket(tx, ty).lamps.push({ tx, ty });
           }
         }
       }
     }
 
-    // Scenic Anime Windmills around Aldea del Alba meadows
     const alba = SAFE_CITIES[0];
     const windmillCoords: [number, number, number][] = [
       [alba.centerTx - 46, alba.centerTy - 38, 0.35],
@@ -1461,20 +1663,10 @@ export class ThreePixelWorldRenderer {
       [alba.centerTx - 36, alba.centerTy + 48, 0.15],
     ];
     for (const [wtx, wty, rotY] of windmillCoords) {
-      const wx = (wtx + 0.5) * SIM_TILE_WORLD_UNITS;
-      const wz = (wty + 0.5) * SIM_TILE_WORLD_UNITS;
-      const gy = getGroundHeightAtWorld(wx, wz);
-      if (gy <= OCEAN_WATER_Y + 0.2) continue;
-      const wm = buildWindmillMesh();
-      wm.position.set(wx, gy, wz);
-      wm.rotation.y = rotY;
-      wm.traverse((c) => {
-        if (c.userData.isWindmillBlades) this.windmillBladesList.push(c);
-      });
-      addStaticCulled(wm, wx, wz);
+      this.getOrCreateChunkBucket(wtx, wty).windmills.push({ tx: wtx, ty: wty, rotY });
     }
 
-    // Volcanic Caldera & Arcane Crystal Mine ambient point lights
+    // Volcanic Caldera & Arcane Crystal Mine global ambient glow sources
     for (const vc of VOLCANO_CRATERS) {
       this.staticLightSources.push({
         wx: vc.cx * SIM_TILE_WORLD_UNITS,
@@ -1495,40 +1687,682 @@ export class ThreePixelWorldRenderer {
     });
   }
 
-  private initNpcs() {
-    for (const npc of WORLD_NPCS) {
-      const rig = buildNpcRig(npc);
-      const wx = (npc.tx + 0.5) * SIM_TILE_WORLD_UNITS;
-      const wz = (npc.ty + 0.5) * SIM_TILE_WORLD_UNITS;
-      rig.root.position.set(wx, getGroundHeightAtWorld(wx, wz), wz);
+  /**
+   * Builds a single 80x80 tile (160x160 3D unit) sector of terrain props, InstancedMesh vegetation,
+   * buildings, lamps, shrines, chests, signposts, and border gates using cached geometries/materials.
+   */
+  private buildWorldChunk(cx: number, cy: number): WorldChunkEntry {
+    const key = `${cx},${cy}`;
+    const existing = this.worldChunks.get(key);
+    if (existing) return existing;
 
-      const badgeText =
-        npc.role === 'villager' ? '#e2e8f0' : npc.role === 'guard' ? '#fcd34d' : '#7dd3fc';
-      const { texture, aspect } = createTextBadgeTexture(
-        npc.name,
-        badgeText,
-        'rgba(10,14,20,0.86)',
-        npc.role === 'villager' ? '#64748b' : npc.role === 'guard' ? '#f59e0b' : '#38bdf8',
-        14
-      );
-      const nameSprite = new THREE.Sprite(
-        new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })
-      );
-      nameSprite.scale.set(0.42 * aspect, 0.42, 1);
-      nameSprite.position.set(0, 2.45, 0);
-      rig.root.add(nameSprite);
+    const group = new THREE.Group();
+    group.name = `chunk_${key}`;
+    this.overworldPropsGroup.add(group);
 
-      this.scene.add(rig.root);
-      this.npcEntries.push({
-        rig,
-        nameSprite,
-        tx: npc.tx,
-        ty: npc.ty,
-        greetTimer: 0,
-        wasNear: false,
-        yawCurrent: 0,
-      });
+    const vegMeshes: THREE.InstancedMesh[] = [];
+    const waystones: THREE.Group[] = [];
+    const signposts: THREE.Group[] = [];
+    const borderGates: BorderGateRig[] = [];
+    const shrines: Array<{ key: string; crystal: THREE.Mesh }> = [];
+    const chests: Array<{ key: string; closed: THREE.Group; open: THREE.Group }> = [];
+    const windmillBlades: THREE.Object3D[] = [];
+    const lights: WorldChunkEntry['lights'] = [];
+
+    // 1. Collect tile instances for this sector
+    const minTx = Math.max(0, cx * CHUNK_TILES);
+    const maxTx = Math.min(this.overworldMap.width - 1, (cx + 1) * CHUNK_TILES - 1);
+    const minTy = Math.max(0, cy * CHUNK_TILES);
+    const maxTy = Math.min(this.overworldMap.height - 1, (cy + 1) * CHUNK_TILES - 1);
+
+    const layerData = new Map<string, { matrices: number[]; colors: number[] | null }>();
+    const pushInst = (
+      layer: string,
+      x: number,
+      y: number,
+      z: number,
+      sx = 1,
+      sy = 1,
+      sz = 1,
+      rotY = 0,
+      tint?: number
+    ) => {
+      let bucket = layerData.get(layer);
+      if (!bucket) {
+        bucket = { matrices: [], colors: tint !== undefined ? [] : null };
+        layerData.set(layer, bucket);
+      }
+      _dummy.position.set(x, y, z);
+      _dummy.rotation.set(0, rotY, 0);
+      _dummy.scale.set(sx, sy, sz);
+      _dummy.updateMatrix();
+      const el = _dummy.matrix.elements;
+      for (let i = 0; i < 16; i++) bucket.matrices.push(el[i]);
+
+      if (tint !== undefined) {
+        if (!bucket.colors) {
+          const priorCount = bucket.matrices.length / 16 - 1;
+          bucket.colors = new Array(priorCount * 3).fill(1);
+        }
+        _color.setHex(tint);
+        bucket.colors.push(_color.r, _color.g, _color.b);
+      } else if (bucket.colors) {
+        bucket.colors.push(1, 1, 1);
+      }
+    };
+
+    const tuftVariations = [0x82c456, 0x67a846, 0x99d668, 0x7ab84e];
+    const oakFoliageVariations = [0xffffff, 0xe8f8d8, 0xf7e09c, 0xd8f3dc];
+    const mushroomCapColors = [0x38bdf8, 0x2dd4bf, 0x67e8f9, 0xa7f3d0];
+    const crystalColors = [0xc084fc, 0x38bdf8, 0xe879f9, 0x818cf8];
+    const flowerColors = [0xfde047, 0xf472b6, 0x38bdf8, 0xf87171, 0xa78bfa];
+    const buildingBounds = this.chunkStaticIndex.get(key)?.buildings ?? [];
+    const tiles = this.overworldMap.tiles;
+    const mapW = this.overworldMap.width;
+    const mapH = this.overworldMap.height;
+
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const tile = tiles[ty * mapW + tx];
+        const wx = (tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const elev = getTerrainHeight(wx, wz);
+        const h = Math.abs((tx * 73856093) ^ (ty * 19349663));
+        const rotQ = (h & 3) * (Math.PI / 2);
+        const dBiome = getDetailedBiomeAt(tx, ty);
+
+        if (tile === TILE_WATER) {
+          if (
+            dBiome === 'lakes' &&
+            h % 19 === 0 &&
+            Math.hypot(tx - MIRROR_LAKE_LOWER.cx, ty - MIRROR_LAKE_LOWER.cy) <
+              MIRROR_LAKE_LOWER.radius * 0.92
+          ) {
+            const padScale = 0.8 + ((h >>> 3) & 3) * 0.16;
+            pushInst(
+              'lilyPad',
+              wx,
+              MIRROR_LAKE_LOWER.waterY + 0.035,
+              wz,
+              padScale,
+              1,
+              padScale,
+              rotQ + (h % 5) * 0.4,
+              h % 2 === 0 ? 0x22c55e : 0x4ade80
+            );
+          }
+          continue;
+        } else if (tile === TILE_LAVA) {
+          if (elev > OCEAN_WATER_Y - 0.1) {
+            pushInst('lava', wx, elev + 0.04, wz, 1, 0.5, 1, rotQ);
+          }
+          continue;
+        } else if (tile === TILE_BRIDGE) {
+          const bridgeTop = Math.max(OCEAN_WATER_Y + 0.28, elev + 0.14) - 2.2;
+          pushInst('bridge', wx, bridgeTop, wz);
+        } else if (tile === TILE_MOUNTAIN) {
+          const mScale = 0.88 + ((h >>> 2) & 7) * 0.14;
+          const mTint =
+            dBiome === 'volcanic' || dBiome === 'abyss'
+              ? 0x4d3a3a
+              : dBiome === 'tundra'
+              ? 0xaec6df
+              : dBiome === 'crystals'
+              ? 0x6b5b95
+              : dBiome === 'canyon'
+              ? 0xb56d49
+              : 0x8d8272;
+          const peakTint =
+            dBiome === 'volcanic' || dBiome === 'abyss'
+              ? 0xd94816
+              : dBiome === 'tundra'
+              ? 0xe8f6ff
+              : dBiome === 'crystals'
+              ? 0xd8b4fe
+              : dBiome === 'canyon'
+              ? 0xe3a876
+              : 0xe6e1d3;
+          const baseEmbed = -0.45;
+          pushInst('mountainBase', wx, elev + baseEmbed + 1.85 * mScale, wz, mScale, mScale * 1.12, mScale, rotQ + 0.3, mTint);
+          pushInst('mountainPeak', wx, elev + baseEmbed + 3.25 * mScale, wz, mScale, mScale, mScale, rotQ + 0.8, peakTint);
+        } else if (tile === TILE_WALL) {
+          const insideBuilding = buildingBounds.some(
+            (b) => tx >= b.tx && tx < b.tx + b.w && ty >= b.ty && ty < b.ty + b.h
+          );
+          if (!insideBuilding) {
+            const wallBase = elev - 0.25;
+            pushInst('wall', wx, wallBase + 1.32, wz, 1, 1, 1, rotQ);
+            pushInst('wallCap', wx, wallBase + 2.72, wz, 1, 1, 1, rotQ);
+          }
+        } else if (tile === TILE_TREE) {
+          const scaleJitter = 0.88 + (((tx * 17 + ty * 31) & 7) / 7) * 0.28;
+          const rotJ = ((tx * 13 + ty * 7) % 6) * 0.52;
+          if (dBiome === 'abyss' || dBiome === 'volcanic') {
+            pushInst(
+              'deadTree',
+              wx,
+              elev + 1.05 * scaleJitter,
+              wz,
+              scaleJitter,
+              scaleJitter * 1.1,
+              scaleJitter,
+              rotJ,
+              dBiome === 'abyss' ? 0x2a1f2d : 0x3b2622
+            );
+          } else {
+            const isPine =
+              dBiome === 'tundra' ||
+              dBiome === 'forest' ||
+              dBiome === 'crystals' ||
+              (tx + ty) % 3 === 0;
+            pushInst('treeTrunk', wx, elev + 0.78 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ);
+            if (isPine) {
+              const pTint =
+                dBiome === 'tundra'
+                  ? 0xdbeafe
+                  : dBiome === 'crystals'
+                  ? 0xc4b5fd
+                  : dBiome === 'canyon'
+                  ? 0xc29b61
+                  : 0xffffff;
+              pushInst('pineLower', wx, elev + 1.68 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ, pTint);
+              pushInst('pineMid', wx, elev + 2.38 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ + 0.35, pTint);
+              pushInst('pineTop', wx, elev + 3.01 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ + 0.7, pTint);
+            } else {
+              const oakTint =
+                dBiome === 'meadows' && h % 5 === 0
+                  ? 0xfbcfe8
+                  : oakFoliageVariations[(h >>> 1) % oakFoliageVariations.length];
+              pushInst('oakCrown', wx, elev + 2.01 * scaleJitter, wz, scaleJitter, scaleJitter * 0.9, scaleJitter, rotJ, oakTint);
+              pushInst(
+                'oakCrownSub',
+                wx + Math.cos(rotJ) * 0.52 * scaleJitter,
+                elev + 2.38 * scaleJitter,
+                wz + Math.sin(rotJ) * 0.52 * scaleJitter,
+                scaleJitter,
+                scaleJitter * 0.9,
+                scaleJitter,
+                rotJ + 0.8,
+                oakTint
+              );
+            }
+          }
+        }
+
+        const inCity = Boolean(getSafeCityAt(tx, ty));
+        const decor = getTileDecor(tx, ty, tile);
+
+        if (
+          !inCity &&
+          elev > OCEAN_WATER_Y + 0.25 &&
+          (tile === TILE_GRASS || tile === TILE_RUIN || tile === TILE_FROST || tile === TILE_VOLCANIC)
+        ) {
+          if ((dBiome === 'forest' || dBiome === 'lakes') && h % 37 === 0) {
+            const ms = 0.75 + ((h >>> 2) & 3) * 0.18;
+            const capTint = mushroomCapColors[(h >>> 4) % mushroomCapColors.length];
+            pushInst('mushroomStem', wx, elev + 0.62 * ms, wz, ms, ms, ms, rotQ);
+            pushInst('mushroomCap', wx, elev + 1.24 * ms, wz, ms * 1.15, ms, ms * 1.15, rotQ, capTint);
+          } else if (dBiome === 'canyon' && h % 53 === 0) {
+            const floatY = elev + 7.5 + (h % 8);
+            const fs = 0.85 + ((h >>> 3) & 3) * 0.25;
+            pushInst('floatingRock', wx, floatY, wz, fs, fs * 0.8, fs, rotQ + 0.3, 0xb87352);
+            if (h % 2 === 0) {
+              pushInst('floatingRuin', wx, floatY + 0.9 * fs, wz, fs, fs, fs, rotQ + 0.5, 0xd8c8ae);
+            }
+          } else if ((dBiome === 'crystals' && h % 23 === 0) || (dBiome === 'canyon' && h % 89 === 0)) {
+            const cs = 0.75 + ((h >>> 2) & 3) * 0.2;
+            const cTint = crystalColors[(h >>> 4) % crystalColors.length];
+            pushInst('crystalCluster', wx, elev + 1.15 * cs, wz, cs, cs * 2.5, cs, rotQ + 0.2, cTint);
+            pushInst('crystalCluster', wx + 0.42, elev + 0.75 * cs, wz - 0.35, cs * 0.65, cs * 1.6, cs * 0.65, rotQ + 1.1, cTint);
+          } else if ((dBiome === 'volcanic' && h % 29 === 0) || (dBiome === 'abyss' && h % 25 === 0)) {
+            const os = 0.75 + ((h >>> 3) & 3) * 0.22;
+            pushInst('obsidianSpire', wx, elev + 1.45 * os, wz, os, os * 1.35, os, rotQ + 0.4, dBiome === 'abyss' ? 0x2e1a36 : 0x1c1420);
+          }
+        }
+
+        if (decor === 'bush') {
+          const bushTint =
+            tile === TILE_FROST
+              ? 0x67a3b8
+              : tile === TILE_RUIN
+              ? 0x5c7d68
+              : dBiome === 'crystals'
+              ? 0x7c6bb0
+              : 0xffffff;
+          const bRot = ((tx * 13 + ty * 7) % 8) * 0.78;
+          pushInst('bush', wx, elev + 0.32, wz, 1.05, 0.88, 1.05, bRot, bushTint);
+          pushInst('bush', wx + 0.34, elev + 0.22, wz - 0.26, 0.72, 0.64, 0.72, bRot + 1.1, bushTint);
+        } else if (decor === 'flower') {
+          const col = flowerColors[Math.abs(tx * 7 + ty * 13) % flowerColors.length];
+          pushInst('flower', wx - 0.35, elev + 0.12, wz + 0.25, 1, 1, 1, 0, col);
+          pushInst('flower', wx + 0.32, elev + 0.12, wz - 0.28, 0.85, 1.1, 0.85, 0.4, col);
+          pushInst('flower', wx + 0.08, elev + 0.11, wz + 0.38, 0.78, 0.95, 0.78, 0.9, col);
+          pushInst('grassTuft', wx - 0.18, elev + 0.15, wz + 0.14, 1.0, 1.0, 1.0, rotQ, tuftVariations[0]);
+        } else if (
+          !decor &&
+          (tile === TILE_GRASS || tile === TILE_RUIN || tile === TILE_FROST || tile === TILE_VOLCANIC)
+        ) {
+          const nearWater =
+            tx > 1 &&
+            ty > 1 &&
+            tx < mapW - 2 &&
+            ty < mapH - 2 &&
+            (tiles[ty * mapW + tx + 1] === TILE_WATER ||
+              tiles[ty * mapW + tx - 1] === TILE_WATER ||
+              tiles[(ty + 1) * mapW + tx] === TILE_WATER ||
+              tiles[(ty - 1) * mapW + tx] === TILE_WATER);
+
+          if (!inCity && nearWater && h % 2 === 0 && elev > OCEAN_WATER_Y + 0.05) {
+            pushInst('grassTuft', wx - 0.28, elev + 0.26, wz + 0.22, 1.35, 1.85, 1.35, rotQ, 0x4d8c46);
+            pushInst('grassTuft', wx + 0.24, elev + 0.22, wz - 0.18, 1.15, 1.55, 1.15, rotQ + 0.7, 0x67a846);
+          } else if (!inCity && h % 21 === 0) {
+            const rs = 0.65 + ((h >>> 4) & 7) * 0.11;
+            const rTint =
+              dBiome === 'volcanic' || dBiome === 'abyss'
+                ? 0x574845
+                : dBiome === 'tundra'
+                ? 0xb8cde0
+                : dBiome === 'canyon'
+                ? 0xb86f4c
+                : dBiome === 'crystals'
+                ? 0x7c6c94
+                : 0x6e786c;
+            pushInst(
+              'rock',
+              wx + ((h & 15) / 15 - 0.5) * 0.8,
+              elev + 0.12 * rs,
+              wz + (((h >>> 3) & 15) / 15 - 0.5) * 0.8,
+              rs * 1.15,
+              rs * 0.75,
+              rs,
+              rotQ + 0.4,
+              rTint
+            );
+          } else if (tile === TILE_GRASS && elev > OCEAN_WATER_Y + 0.35 && h % 3 === 0) {
+            const ox = ((h & 7) / 7 - 0.5) * 0.85;
+            const oz = (((h >>> 3) & 7) / 7 - 0.5) * 0.85;
+            const tTint = dBiome === 'canyon' ? 0xb8964e : tuftVariations[(h >>> 2) % tuftVariations.length];
+            pushInst('grassTuft', wx + ox, elev + 0.16, wz + oz, 1.05, 1.05, 1.05, rotQ, tTint);
+            if ((h & 1) === 0) {
+              pushInst('grassTuft', wx + ox + 0.18, elev + 0.14, wz + oz - 0.16, 0.85, 0.9, 0.85, rotQ + 0.9, tTint);
+            }
+          } else if (!inCity && tile === TILE_RUIN && h % 7 === 0) {
+            const ox = ((h & 7) / 7 - 0.5) * 0.75;
+            const oz = (((h >>> 3) & 7) / 7 - 0.5) * 0.75;
+            pushInst('grassTuft', wx + ox, elev + 0.14, wz + oz, 0.9, 0.88, 0.9, rotQ, 0x8c7a58);
+          } else if (!inCity && tile === TILE_FROST && h % 8 === 0) {
+            const ox = ((h & 7) / 7 - 0.5) * 0.75;
+            const oz = (((h >>> 3) & 7) / 7 - 0.5) * 0.75;
+            pushInst('grassTuft', wx + ox, elev + 0.14, wz + oz, 0.85, 0.82, 0.85, rotQ, 0x8cc6db);
+          } else if (!inCity && tile === TILE_VOLCANIC && h % 19 === 0) {
+            pushInst('bush', wx, elev + 0.24, wz, 0.72, 0.55, 0.72, rotQ, 0x54382e);
+          }
+        }
+      }
     }
+
+    // Create exact-sized InstancedMeshes sharing cached geometry & material across all chunks
+    for (const [layer, data] of layerData) {
+      const template = this.tileLayers[layer];
+      if (!template) continue;
+      const count = data.matrices.length / 16;
+      if (count <= 0) continue;
+      const inst = new THREE.InstancedMesh(template.geometry, template.material, count);
+      inst.instanceMatrix.array.set(data.matrices);
+      inst.instanceMatrix.needsUpdate = true;
+      if (data.colors) {
+        const colAttr = new THREE.InstancedBufferAttribute(new Float32Array(data.colors), 3);
+        inst.instanceColor = colAttr;
+        colAttr.needsUpdate = true;
+      }
+      inst.count = count;
+      inst.castShadow = template.castShadow;
+      inst.receiveShadow = template.receiveShadow;
+      inst.computeBoundingSphere();
+      if (layer === 'bush' || layer === 'flower' || layer === 'grassTuft' || layer === 'lilyPad') {
+        inst.visible = this.graphicsParams.vegetationEnabled;
+        vegMeshes.push(inst);
+      }
+      group.add(inst);
+    }
+
+    // 2. Build static POIs assigned to this sector
+    const bucket = this.chunkStaticIndex.get(key);
+    if (bucket) {
+      for (const b of bucket.buildings) {
+        const mesh = buildBuildingMesh(b);
+        const wx = (b.tx + b.w * 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (b.ty + b.h * 0.5) * SIM_TILE_WORLD_UNITS;
+        const groundY = getGroundHeightAtWorld(wx, wz);
+        mesh.position.y = groundY;
+        group.add(mesh);
+
+        const doorWx = (b.doorTx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const doorWz =
+          b.doorSide === 'north'
+            ? b.ty * SIM_TILE_WORLD_UNITS - 0.55
+            : (b.ty + b.h) * SIM_TILE_WORLD_UNITS + 0.55;
+        lights.push({ wx: doorWx, wy: groundY + 2.4, wz: doorWz, color: 0xfbbf24, intensity: 2.3, distance: 13 });
+        lights.push({ wx, wy: groundY + 2.75, wz, color: 0xffedd5, intensity: 2.4, distance: 15 });
+        if (b.kind === 'guild_hall') {
+          lights.push({ wx: doorWx - 4.2, wy: groundY + 2.45, wz: doorWz + 1.0, color: 0xfde68a, intensity: 2.1, distance: 13 });
+        }
+      }
+
+      for (const ws of bucket.waystones) {
+        const g = buildWaystoneMesh(ws.tx, ws.ty, ws.name);
+        const wx = (ws.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (ws.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const groundY = getGroundHeightAtWorld(wx, wz);
+        g.position.y = groundY;
+        waystones.push(g);
+        group.add(g);
+        lights.push({ wx, wy: groundY + 2.85, wz, color: 0x22d3ee, intensity: 4.2, distance: 20 });
+      }
+
+      for (const sign of bucket.signposts) {
+        const g = buildSignpostMesh(sign);
+        const wx = (sign.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (sign.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const groundY = getGroundHeightAtWorld(wx, wz);
+        g.position.set(wx, groundY, wz);
+        g.rotation.y = sign.yaw;
+        signposts.push(g);
+        group.add(g);
+        lights.push({ wx, wy: groundY + 3.2, wz, color: 0xfef08a, intensity: 2.2, distance: 14 });
+      }
+
+      for (const gate of bucket.borderGates) {
+        const rig = buildBorderGateMesh(gate);
+        const wx = (gate.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (gate.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const groundY = getGroundHeightAtWorld(wx, wz);
+        rig.group.position.set(wx, groundY, wz);
+        rig.group.rotation.y = gate.yaw;
+        borderGates.push(rig);
+        group.add(rig.group);
+        lights.push({ wx: wx - 5.5, wy: groundY + 5.2, wz, color: 0xf97316, intensity: 3.2, distance: 18 });
+        lights.push({ wx: wx + 5.5, wy: groundY + 5.2, wz, color: 0xf97316, intensity: 3.2, distance: 18 });
+      }
+
+      for (const sh of bucket.shrines) {
+        const wx = (sh.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (sh.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const groundY = getGroundHeightAtWorld(wx, wz);
+        const { group: sg, crystal } = buildShrineMesh(sh.tx, sh.ty);
+        sg.position.y = groundY;
+        shrines.push({ key: sh.key, crystal });
+        group.add(sg);
+        lights.push({ wx, wy: groundY + 2.0, wz, color: 0x38bdf8, intensity: 2.8, distance: 15 });
+      }
+
+      for (const ch of bucket.chests) {
+        const wx = (ch.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (ch.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const groundY = getGroundHeightAtWorld(wx, wz);
+        const closed = buildChestMesh(ch.tx, ch.ty, false);
+        const open = buildChestMesh(ch.tx, ch.ty, true);
+        closed.position.y = groundY;
+        open.position.y = groundY;
+        open.visible = false;
+        chests.push({ key: ch.key, closed, open });
+        group.add(closed);
+        group.add(open);
+      }
+
+      for (const lp of bucket.lamps) {
+        const wx = (lp.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (lp.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const groundY = getGroundHeightAtWorld(wx, wz);
+        const lamp = buildLampMesh(lp.tx, lp.ty);
+        lamp.position.y = groundY;
+        group.add(lamp);
+        lights.push({ wx, wy: groundY + 2.4, wz, color: 0xfbbf24, intensity: 3.8, distance: 18 });
+      }
+
+      for (const wmSpec of bucket.windmills) {
+        const wx = (wmSpec.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+        const wz = (wmSpec.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+        const gy = getGroundHeightAtWorld(wx, wz);
+        if (gy <= OCEAN_WATER_Y + 0.2) continue;
+        const wm = buildWindmillMesh();
+        wm.position.set(wx, gy, wz);
+        wm.rotation.y = wmSpec.rotY;
+        wm.traverse((c) => {
+          if (c.userData.isWindmillBlades) windmillBlades.push(c);
+        });
+        group.add(wm);
+      }
+    }
+
+    const entry: WorldChunkEntry = {
+      key,
+      cx,
+      cy,
+      group,
+      vegMeshes,
+      waystones,
+      signposts,
+      borderGates,
+      shrines,
+      chests,
+      windmillBlades,
+      lights,
+    };
+    this.worldChunks.set(key, entry);
+    return entry;
+  }
+
+  /**
+   * Generates ONLY the player's starting chunk (Aldea del Alba) and its 8 immediate neighbors (3x3 = 9)
+   * asynchronously across animation frames while updating a smooth 0% -> 100% progress bar.
+   */
+  public initStartingChunksAsync(
+    startSimX: number,
+    startSimY: number,
+    onProgress?: (pct: number, label: string) => void
+  ): () => void {
+    this.starterChunkCancel?.();
+
+    const startTx = Math.floor(startSimX / TILE_SIZE);
+    const startTy = Math.floor(startSimY / TILE_SIZE);
+    const scx = Math.max(0, Math.min(CHUNK_GRID_W - 1, Math.floor(startTx / CHUNK_TILES)));
+    const scy = Math.max(0, Math.min(CHUNK_GRID_H - 1, Math.floor(startTy / CHUNK_TILES)));
+
+    const starterQueue: Array<{ cx: number; cy: number; key: string; dist: number }> = [];
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const cx = scx + dx;
+        const cy = scy + dy;
+        if (cx < 0 || cy < 0 || cx >= CHUNK_GRID_W || cy >= CHUNK_GRID_H) continue;
+        starterQueue.push({ cx, cy, key: `${cx},${cy}`, dist: Math.abs(dx) + Math.abs(dy) });
+      }
+    }
+    starterQueue.sort((a, b) => a.dist - b.dist);
+
+    let cancelled = false;
+    let rafId = 0;
+    let builtCount = 0;
+    const total = Math.max(1, starterQueue.length);
+    this.starterChunksRunning = true;
+    onProgress?.(6, 'Preparando sector inicial (Aldea del Alba)…');
+
+    const step = () => {
+      if (cancelled || this.disposed) {
+        this.starterChunksRunning = false;
+        return;
+      }
+
+      if (builtCount < starterQueue.length) {
+        const target = starterQueue[builtCount];
+        const chunk = this.buildWorldChunk(target.cx, target.cy);
+        chunk.group.visible = true;
+        if (!this.visibleChunks.includes(chunk)) {
+          this.visibleChunks.push(chunk);
+        }
+        builtCount++;
+        const pct = Math.min(92, 10 + Math.round((builtCount / total) * 82));
+        onProgress?.(pct, `Cargando sector ${builtCount}/${total}…`);
+        rafId = requestAnimationFrame(step);
+        return;
+      }
+
+      // Final warm shader pass on starter chunks
+      try {
+        this.renderer.compile(this.scene, this.camera);
+      } catch {
+        // Ignore non-fatal shader compile check
+      }
+      this.starterChunksRunning = false;
+      onProgress?.(100, '¡Reino listo!');
+    };
+
+    rafId = requestAnimationFrame(step);
+
+    const cancel = () => {
+      cancelled = true;
+      this.starterChunksRunning = false;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+    this.starterChunkCancel = cancel;
+    return cancel;
+  }
+
+  private updateOverworldChunkStreaming(camTx: number, camTy: number) {
+    const curCx = Math.max(0, Math.min(CHUNK_GRID_W - 1, Math.floor(camTx / CHUNK_TILES)));
+    const curCy = Math.max(0, Math.min(CHUNK_GRID_H - 1, Math.floor(camTy / CHUNK_TILES)));
+
+    // Enqueue nearby sectors up to CHUNK_VISIBLE_RADIUS (2 sectors)
+    for (let dy = -CHUNK_VISIBLE_RADIUS; dy <= CHUNK_VISIBLE_RADIUS; dy++) {
+      for (let dx = -CHUNK_VISIBLE_RADIUS; dx <= CHUNK_VISIBLE_RADIUS; dx++) {
+        const cx = curCx + dx;
+        const cy = curCy + dy;
+        if (cx < 0 || cy < 0 || cx >= CHUNK_GRID_W || cy >= CHUNK_GRID_H) continue;
+        const key = `${cx},${cy}`;
+        if (!this.worldChunks.has(key) && !this.chunkQueuedSet.has(key)) {
+          this.chunkBuildQueue.push({ cx, cy, key });
+          this.chunkQueuedSet.add(key);
+        }
+      }
+    }
+
+    let builtChunkNow = false;
+    // Build at most 1 queued sector per frame (prioritizing closest to player)
+    if (!this.starterChunksRunning && this.chunkBuildQueue.length > 0) {
+      let bestIdx = 0;
+      let bestScore = Infinity;
+      for (let i = 0; i < this.chunkBuildQueue.length; i++) {
+        const q = this.chunkBuildQueue[i];
+        const distSq = (q.cx - curCx) * (q.cx - curCx) + (q.cy - curCy) * (q.cy - curCy);
+        if (distSq < bestScore) {
+          bestScore = distSq;
+          bestIdx = i;
+        }
+      }
+      // If FPS is dipping below ~34, only force-build immediate neighbor sectors (distSq <= 2)
+      const shouldDeferOuter = this.currentFps < 34 && bestScore > 2 && (this.renderFrameCount & 1) === 1;
+      if (!shouldDeferOuter) {
+        const [next] = this.chunkBuildQueue.splice(bestIdx, 1);
+        if (next) {
+          this.chunkQueuedSet.delete(next.key);
+          if (!this.worldChunks.has(next.key)) {
+            this.buildWorldChunk(next.cx, next.cy);
+            builtChunkNow = true;
+          }
+        }
+      }
+    }
+
+    // Toggle sector visibility only when player moves across chunk boundaries or a new chunk built
+    if (builtChunkNow || curCx !== this.lastChunkCx || curCy !== this.lastChunkCy) {
+      this.lastChunkCx = curCx;
+      this.lastChunkCy = curCy;
+      this.visibleChunks.length = 0;
+      for (const chunk of this.worldChunks.values()) {
+        const dist = Math.max(Math.abs(chunk.cx - curCx), Math.abs(chunk.cy - curCy));
+        const vis = dist <= CHUNK_VISIBLE_RADIUS;
+        chunk.group.visible = vis;
+        if (vis) {
+          this.visibleChunks.push(chunk);
+        }
+      }
+    }
+  }
+
+  private initNpcs(initialSimX: number, initialSimY: number) {
+    const startWx = initialSimX * SIM_TO_3D;
+    const startWz = initialSimY * SIM_TO_3D;
+    this.pendingNpcs = WORLD_NPCS.map((npc, idx) => ({ npc, idx })).sort((a, b) => {
+      const da = Math.hypot(
+        (a.npc.tx + 0.5) * SIM_TILE_WORLD_UNITS - startWx,
+        (a.npc.ty + 0.5) * SIM_TILE_WORLD_UNITS - startWz
+      );
+      const db = Math.hypot(
+        (b.npc.tx + 0.5) * SIM_TILE_WORLD_UNITS - startWx,
+        (b.npc.ty + 0.5) * SIM_TILE_WORLD_UNITS - startWz
+      );
+      return da - db;
+    });
+    // Build only the immediate nearest 4 NPCs at frame 0; stream remaining NPCs smoothly across frames
+    const immediate = Math.min(4, this.pendingNpcs.length);
+    for (let i = 0; i < immediate; i++) {
+      const next = this.pendingNpcs.shift();
+      if (next) this.buildQueuedNpc(next.npc, next.idx);
+    }
+  }
+
+  private buildQueuedNpc(npc: NpcDefinition, idx: number) {
+    if (this.npcEntries[idx]) return;
+    const rig = buildNpcRig(npc);
+    const wx = (npc.tx + 0.5) * SIM_TILE_WORLD_UNITS;
+    const wz = (npc.ty + 0.5) * SIM_TILE_WORLD_UNITS;
+    const groundY = getGroundHeightAtWorld(wx, wz);
+    rig.root.position.set(wx, groundY, wz);
+    rig.root.visible = false;
+
+    const badgeText =
+      npc.role === 'villager' ? '#e2e8f0' : npc.role === 'guard' ? '#fcd34d' : '#7dd3fc';
+    const { texture, aspect } = createTextBadgeTexture(
+      npc.name,
+      badgeText,
+      'rgba(10,14,20,0.86)',
+      npc.role === 'villager' ? '#64748b' : npc.role === 'guard' ? '#f59e0b' : '#38bdf8',
+      14
+    );
+    const nameSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })
+    );
+    nameSprite.scale.set(0.42 * aspect, 0.42, 1);
+    nameSprite.position.set(0, 2.45, 0);
+    nameSprite.visible = false;
+    rig.root.add(nameSprite);
+
+    let guildIconSprite: THREE.Sprite | null = null;
+    let floatingBook: THREE.Object3D | null = null;
+    for (let c = 0; c < rig.root.children.length; c++) {
+      const ch = rig.root.children[c];
+      if (ch.userData?.isGuildFloatingIcon) {
+        guildIconSprite = ch as THREE.Sprite;
+        guildIconSprite.visible = false;
+      } else if (ch.userData?.floatingBook) {
+        floatingBook = ch;
+      }
+    }
+
+    this.scene.add(rig.root);
+    this.npcEntries[idx] = {
+      rig,
+      nameSprite,
+      guildIconSprite,
+      floatingBook,
+      tx: npc.tx,
+      ty: npc.ty,
+      lastGroundY: groundY,
+      cachedBadge: null,
+      greetTimer: 0,
+      wasNear: false,
+      yawCurrent: 0,
+    };
   }
 
   private initAmbientParticles() {
@@ -1559,6 +2393,15 @@ export class ThreePixelWorldRenderer {
 
   private updateAmbientParticles(dt: number, worldTime: number) {
     if (!this.ambientPoints) return;
+    const density = this.graphicsParams.particleDensity;
+    if (density <= 0) {
+      this.ambientPoints.visible = false;
+      return;
+    }
+    this.ambientPoints.visible = true;
+    const activeCount = Math.max(1, Math.floor(this.ambientSeeds.length * density));
+    this.ambientPoints.geometry.setDrawRange(0, activeCount);
+
     let targetHex = 0x86efac; // Fireflies & butterflies in meadows/forest
     let riseSpeed = 0.22;
     if (this.currentBiome === 'frost' || this.currentBiome === 'tundra') {
@@ -1585,8 +2428,7 @@ export class ThreePixelWorldRenderer {
 
     const posAttr = this.ambientPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
     const baseHeight = this.getActiveGroundY(this.camFocusX, this.camFocusZ);
-    const count = this.ambientSeeds.length;
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < activeCount; i++) {
       const seed = this.ambientSeeds[i];
       const idx = i * 3;
       let x = this.ambientPositions[idx] + Math.sin(worldTime * 0.75 + seed) * dt * 0.55;
@@ -1693,18 +2535,14 @@ export class ThreePixelWorldRenderer {
       sizeAttr,
       ageAttr,
       lifeAttr,
+      staticDirty: false,
+      aliveCount: 0,
     };
   }
 
   private initDynamicParticles() {
-    this.sparkPool = this.createGpuParticlePool(
-      this.isSoftwareGl ? 200 : 800,
-      createSparkParticleTexture()
-    );
-    this.frostPool = this.createGpuParticlePool(
-      this.isSoftwareGl ? 80 : 240,
-      createFrostParticleTexture()
-    );
+    this.sparkPool = this.createGpuParticlePool(800, createSparkParticleTexture());
+    this.frostPool = this.createGpuParticlePool(240, createFrostParticleTexture());
 
     const swGeo = new THREE.RingGeometry(0.66, 1.0, 32);
     for (let i = 0; i < 16; i++) {
@@ -1738,6 +2576,10 @@ export class ThreePixelWorldRenderer {
   ) {
     const idx = pool.cursor;
     pool.cursor = (idx + 1) % pool.maxCount;
+    if (pool.age[idx] >= pool.life[idx]) {
+      pool.aliveCount++;
+    }
+    pool.staticDirty = true;
     const i3 = idx * 3;
     pool.pos[i3] = x;
     pool.pos[i3 + 1] = y;
@@ -1765,6 +2607,9 @@ export class ThreePixelWorldRenderer {
     size = 0.28,
     life = 0.45
   ) {
+    const density = this.graphicsParams.particleDensity;
+    if (density <= 0) return;
+    if (density < 1 && Math.random() > density) return;
     this.emitFromPool(this.sparkPool, x, y, z, vx, vy, vz, colorHex, size, life);
   }
 
@@ -1779,10 +2624,14 @@ export class ThreePixelWorldRenderer {
     size = 0.32,
     life = 0.6
   ) {
+    const density = this.graphicsParams.particleDensity;
+    if (density <= 0) return;
+    if (density < 1 && Math.random() > density) return;
     this.emitFromPool(this.frostPool, x, y, z, vx, vy, vz, colorHex, size, life);
   }
 
   private spawnShockwave(x: number, y: number, z: number, colorHex: number, maxRadius = 2.4) {
+    if (this.graphicsParams.particleDensity <= 0) return;
     for (let i = 0; i < this.shockwavePool.length; i++) {
       const slot = this.shockwavePool[i];
       if (!slot.active) {
@@ -1801,11 +2650,16 @@ export class ThreePixelWorldRenderer {
   }
 
   private updatePool(pool: GpuParticlePool, dt: number, gravity: number) {
+    if (pool.aliveCount <= 0 && !pool.staticDirty) return;
     let anyDirty = false;
     for (let i = 0; i < pool.maxCount; i++) {
       const l = pool.life[i];
       if (pool.age[i] < l) {
-        pool.age[i] += dt;
+        const nextAge = pool.age[i] + dt;
+        pool.age[i] = nextAge;
+        if (nextAge >= l) {
+          pool.aliveCount = Math.max(0, pool.aliveCount - 1);
+        }
         const i3 = i * 3;
         pool.vel[i3 + 1] += gravity * dt;
         pool.pos[i3] += pool.vel[i3] * dt;
@@ -1816,9 +2670,12 @@ export class ThreePixelWorldRenderer {
     }
     if (anyDirty) {
       pool.posAttr.needsUpdate = true;
+      pool.ageAttr.needsUpdate = true;
+    }
+    if (pool.staticDirty) {
+      pool.staticDirty = false;
       pool.colAttr.needsUpdate = true;
       pool.sizeAttr.needsUpdate = true;
-      pool.ageAttr.needsUpdate = true;
       pool.lifeAttr.needsUpdate = true;
     }
   }
@@ -1893,6 +2750,14 @@ export class ThreePixelWorldRenderer {
         if (Math.abs(src.wx - this.camFocusX) > 34 || Math.abs(src.wz - this.camFocusZ) > 34) continue;
         consider(src.wx, src.wy, src.wz, src.color, src.intensity, src.distance);
       }
+      for (let cIdx = 0; cIdx < this.visibleChunks.length; cIdx++) {
+        const chunkLights = this.visibleChunks[cIdx].lights;
+        for (let lIdx = 0; lIdx < chunkLights.length; lIdx++) {
+          const src = chunkLights[lIdx];
+          if (Math.abs(src.wx - this.camFocusX) > 34 || Math.abs(src.wz - this.camFocusZ) > 34) continue;
+          consider(src.wx, src.wy, src.wz, src.color, src.intensity, src.distance);
+        }
+      }
 
       for (let d = 0; d < snapshot.dungeons.length; d++) {
         const dg = snapshot.dungeons[d];
@@ -1914,6 +2779,10 @@ export class ThreePixelWorldRenderer {
         if (!pair.closed.visible) continue;
         if (Math.abs(pair.wx - this.camFocusX) > 28 || Math.abs(pair.wz - this.camFocusZ) > 28) continue;
         consider(pair.wx, 1.0, pair.wz, 0xfbbf24, 1.85, 8.5);
+      }
+      if (this.dungeonBossChest && this.dungeonBossChest.rig.closed.visible) {
+        const bc = this.dungeonBossChest;
+        consider(bc.wx, 1.5, bc.wz, bc.unlocked ? 0xfbbf24 : 0xef4444, bc.unlocked ? 3.4 : 2.6, 13);
       }
       if (this.activeDungeonPortalPos?.open) {
         const wx = (this.activeDungeonPortalPos.tx + 0.5) * SIM_TILE_WORLD_UNITS;
@@ -1951,9 +2820,14 @@ export class ThreePixelWorldRenderer {
       consider(bx, this.getActiveGroundY(bx, bz) + 1.0, bz, 0xf59e0b, 2.6, 12);
     }
 
+    const camTx = Math.floor(this.camFocusX / SIM_TILE_WORLD_UNITS);
+    const camTy = Math.floor(this.camFocusZ / SIM_TILE_WORLD_UNITS);
+    const inSafeCity = this.activeDungeonId === null && getSafeCityAt(camTx, camTy) !== null;
+    const activeLightLimit = inSafeCity ? Math.min(poolLen, 2) : poolLen;
+
     for (let k = 0; k < poolLen; k++) {
       const pl = this.lightPool[k];
-      if (this.lightBestInt[k] > 0) {
+      if (k < activeLightLimit && this.lightBestInt[k] > 0) {
         pl.visible = true;
         pl.position.set(this.lightBestX[k], this.lightBestY[k], this.lightBestZ[k]);
         pl.color.setHex(this.lightBestCol[k]);
@@ -1971,6 +2845,8 @@ export class ThreePixelWorldRenderer {
     this.camFocusZ = simY * SIM_TO_3D;
     this.focusInitialized = true;
     this.lastCamTx = -9999;
+    this.lastChunkCx = -999;
+    this.lastChunkCy = -999;
     this.lastNearSnapX = -99999;
     this.lastNearSnapZ = -99999;
     this.lastFarSnapX = -99999;
@@ -2029,12 +2905,6 @@ export class ThreePixelWorldRenderer {
   }
 
   private clearDungeonProps() {
-    for (const entry of this.dungeonCrateMeshes.values()) {
-      this.scene.remove(entry.mesh);
-      disposeGroupMaterials(entry.mesh);
-    }
-    this.dungeonCrateMeshes.clear();
-
     for (const pair of this.dungeonChestGroups.values()) {
       this.scene.remove(pair.closed);
       this.scene.remove(pair.open);
@@ -2042,6 +2912,22 @@ export class ThreePixelWorldRenderer {
       disposeGroupMaterials(pair.open);
     }
     this.dungeonChestGroups.clear();
+
+    if (this.dungeonBossChest) {
+      const bc = this.dungeonBossChest;
+      this.scene.remove(bc.rig.closed);
+      this.scene.remove(bc.rig.open);
+      disposeGroupMaterials(bc.rig.closed);
+      disposeGroupMaterials(bc.rig.open);
+      bc.rig.sealGroup.traverse((o) => {
+        if (o instanceof THREE.Mesh) o.geometry.dispose();
+      });
+      bc.rig.auraRing.geometry.dispose();
+      bc.lockedTexture.dispose();
+      bc.unlockedTexture.dispose();
+      bc.labelSprite.material.dispose();
+      this.dungeonBossChest = null;
+    }
 
     for (const torch of this.dungeonTorchEntries) {
       this.scene.remove(torch.group);
@@ -2094,16 +2980,6 @@ export class ThreePixelWorldRenderer {
       this.activeDungeonKey = targetKey;
       this.activeDungeonBiome = layout.biome;
 
-      for (const k of layout.crateKeys) {
-        const [cx, cy] = k.split(',').map(Number);
-        const m = buildDestructibleMesh(cx, cy);
-        const wx = (cx + 0.5) * SIM_TILE_WORLD_UNITS;
-        const wz = (cy + 0.5) * SIM_TILE_WORLD_UNITS;
-        m.position.y = 0;
-        this.dungeonCrateMeshes.set(`${dng.id}:${dng.floor}:${k}`, { mesh: m, wx, wz });
-        this.scene.add(m);
-      }
-
       for (const k of layout.chestKeys) {
         const [cx, cy] = k.split(',').map(Number);
         const closed = buildChestMesh(cx, cy, false);
@@ -2118,8 +2994,62 @@ export class ThreePixelWorldRenderer {
         this.scene.add(open);
       }
 
+      if (layout.bossChestSpot) {
+        const bx = layout.bossChestSpot.tx;
+        const by = layout.bossChestSpot.ty;
+        const rig = buildBossChestMesh(bx, by);
+        const unlocked = Boolean(dng.bossChestUnlocked);
+        rig.sealGroup.visible = !unlocked;
+        if (unlocked) {
+          rig.lockGemMat.color.setHex(0xfef08a);
+          rig.lockGemMat.emissive.setHex(0xfbbf24);
+          rig.trimMat.emissiveIntensity = 1.25;
+          (rig.auraRing.material as THREE.MeshBasicMaterial).color.setHex(0xfbbf24);
+        }
+        const lockedBadge = createTextBadgeTexture(
+          'Cofre del Jefe · Derrota al Jefe para desbloquear',
+          '#fecaca',
+          'rgba(24,8,12,0.92)',
+          '#ef4444',
+          14
+        );
+        const unlockedBadge = createTextBadgeTexture(
+          'Cofre del Jefe Desbloqueado',
+          '#fef08a',
+          'rgba(22,16,6,0.92)',
+          '#fbbf24',
+          15
+        );
+        const labelSprite = new THREE.Sprite(
+          new THREE.SpriteMaterial({
+            map: unlocked ? unlockedBadge.texture : lockedBadge.texture,
+            transparent: true,
+            depthWrite: false,
+          })
+        );
+        const curAspect = unlocked ? unlockedBadge.aspect : lockedBadge.aspect;
+        labelSprite.scale.set(0.56 * curAspect, 0.56, 1);
+        labelSprite.position.set(0, 2.35, 0);
+        rig.closed.add(labelSprite);
+        this.scene.add(rig.closed);
+        this.scene.add(rig.open);
+        this.dungeonBossChest = {
+          rig,
+          labelSprite,
+          lockedTexture: lockedBadge.texture,
+          unlockedTexture: unlockedBadge.texture,
+          unlocked,
+          wx: (bx + 0.5) * SIM_TILE_WORLD_UNITS,
+          wz: (by + 0.5) * SIM_TILE_WORLD_UNITS,
+          fullKey: `${dng.id}:${dng.floor}:${bx},${by}`,
+        };
+      }
+
       // Wall-mounted flickering torches spaced through corridors and boss chambers
-      const occupiedProps = new Set<string>([...layout.crateKeys, ...layout.chestKeys]);
+      const occupiedProps = new Set<string>(layout.chestKeys);
+      if (layout.bossChestSpot) {
+        occupiedProps.add(`${layout.bossChestSpot.tx},${layout.bossChestSpot.ty}`);
+      }
       const torchCells = new Set<string>();
       const dW = layout.map.width;
       const dH = layout.map.height;
@@ -2194,14 +3124,16 @@ export class ThreePixelWorldRenderer {
     if (this.overworldTerrainGroup) {
       this.overworldTerrainGroup.visible = showOverworld;
     }
+    if (this.overworldPropsGroup) {
+      this.overworldPropsGroup.visible = showOverworld;
+    }
+    for (const inst of Object.values(this.tileLayers)) {
+      inst.visible = !showOverworld;
+    }
     if (!showOverworld) {
-      for (const se of this.staticCulledEntries) se.obj.visible = false;
-      for (const entry of this.crateMeshes.values()) entry.mesh.visible = false;
-      for (const pair of this.chestGroups.values()) {
-        pair.closed.visible = false;
-        pair.open.visible = false;
+      for (const npcEntry of this.npcEntries) {
+        if (npcEntry) npcEntry.rig.root.visible = false;
       }
-      for (const npcEntry of this.npcEntries) npcEntry.rig.root.visible = false;
     } else {
       this.lastNearSnapX = -99999;
       this.lastNearSnapZ = -99999;
@@ -2259,6 +3191,9 @@ export class ThreePixelWorldRenderer {
       if ((e.dungeonId ?? null) !== this.activeDungeonId) continue;
       const ex = e.x * SIM_TO_3D;
       const ez = e.y * SIM_TO_3D;
+      const hdx = ex - p3x;
+      const hdz = ez - p3z;
+      if (hdx * hdx + hdz * hdz > 3136) continue;
       const groundY = this.getActiveGroundY(ex, ez);
       const centerZ =
         (e.z ?? 0) +
@@ -2299,13 +3234,24 @@ export class ThreePixelWorldRenderer {
     if (dir.y < -0.01) {
       const tStart = Math.max(0.9, camToHeroAlongRay + 0.75);
       const tEnd = camToHeroAlongRay + 26;
-      for (let t = tStart; t <= tEnd; t += 0.35) {
+      let prevT = tStart;
+      for (let t = tStart; t <= tEnd; t += 0.85) {
         const rayX = origin.x + dir.x * t;
         const rayY = origin.y + dir.y * t;
         const rayZ = origin.z + dir.z * t;
         if (rayY <= this.getActiveGroundY(rayX, rayZ) + 0.04) {
-          const simX = rayX / SIM_TO_3D;
-          const simY = rayZ / SIM_TO_3D;
+          let lo = prevT;
+          let hi = t;
+          for (let it = 0; it < 3; it++) {
+            const mid = (lo + hi) * 0.5;
+            const mx = origin.x + dir.x * mid;
+            const my = origin.y + dir.y * mid;
+            const mz = origin.z + dir.z * mid;
+            if (my <= this.getActiveGroundY(mx, mz) + 0.04) hi = mid;
+            else lo = mid;
+          }
+          const simX = (origin.x + dir.x * hi) / SIM_TO_3D;
+          const simY = (origin.z + dir.z * hi) / SIM_TO_3D;
           const dist = Math.hypot(simX - playerX, simY - playerY);
           if (dist >= 14 && dist <= 520) {
             return {
@@ -2316,6 +3262,7 @@ export class ThreePixelWorldRenderer {
           }
           break;
         }
+        prevT = t;
       }
     }
 
@@ -2390,11 +3337,15 @@ export class ThreePixelWorldRenderer {
       if ((bag.dungeonId ?? null) !== heroDngId) continue;
       const bx = bag.x * SIM_TO_3D;
       const bz = bag.y * SIM_TO_3D;
+      const dx = bx - h3x;
+      const dz = bz - h3z;
+      const heroDistSq = dx * dx + dz * dz;
+      if (heroDistSq > 784) continue;
       const by = (heroDngId ? 0 : getGroundHeightAtWorld(bx, bz)) + 0.42;
       _toTarget.set(bx - camPos.x, by - camPos.y, bz - camPos.z);
       const dist3 = _toTarget.length();
-      const heroDist3 = Math.hypot(bx - h3x, bz - h3z);
-      if (heroDist3 > 28 || dist3 < 0.3) continue;
+      if (dist3 < 0.3) continue;
+      const heroDist3 = Math.sqrt(heroDistSq);
       _toTarget.divideScalar(dist3);
       const dot = _toTarget.dot(_camForward);
       if (dot * dist3 > camToHeroAlongRay + 0.1 && dot > 0.94 && dist3 < bestScore) {
@@ -2413,11 +3364,15 @@ export class ThreePixelWorldRenderer {
       for (const h of snapshot.herbs) {
         const hx = h.x * SIM_TO_3D;
         const hz = h.y * SIM_TO_3D;
+        const dx = hx - h3x;
+        const dz = hz - h3z;
+        const heroDistSq = dx * dx + dz * dz;
+        if (heroDistSq > 225) continue;
         const hy = getGroundHeightAtWorld(hx, hz) + 0.48;
         _toTarget.set(hx - camPos.x, hy - camPos.y, hz - camPos.z);
         const dist3 = _toTarget.length();
-        const heroDist3 = Math.hypot(hx - h3x, hz - h3z);
-        if (heroDist3 > 15 || dist3 < 0.25) continue;
+        if (dist3 < 0.25) continue;
+        const heroDist3 = Math.sqrt(heroDistSq);
         _toTarget.divideScalar(dist3);
         const dot = _toTarget.dot(_camForward);
         if (dot * dist3 > camToHeroAlongRay + 0.1 && dot > 0.92 && dist3 < bestScore) {
@@ -2437,11 +3392,15 @@ export class ThreePixelWorldRenderer {
       if ((loot.dungeonId ?? null) !== heroDngId) continue;
       const lx = loot.x * SIM_TO_3D;
       const lz = loot.y * SIM_TO_3D;
+      const dx = lx - h3x;
+      const dz = lz - h3z;
+      const heroDistSq = dx * dx + dz * dz;
+      if (heroDistSq > 256) continue;
       const ly = (heroDngId ? 0 : getGroundHeightAtWorld(lx, lz)) + 0.56;
       _toTarget.set(lx - camPos.x, ly - camPos.y, lz - camPos.z);
       const dist3 = _toTarget.length();
-      const heroDist3 = Math.hypot(lx - h3x, lz - h3z);
-      if (heroDist3 > 16 || dist3 < 0.25) continue;
+      if (dist3 < 0.25) continue;
+      const heroDist3 = Math.sqrt(heroDistSq);
       _toTarget.divideScalar(dist3);
       const dot = _toTarget.dot(_camForward);
       if (dot * dist3 > camToHeroAlongRay + 0.1 && dot > 0.92 && dist3 < bestScore) {
@@ -2471,13 +3430,18 @@ export class ThreePixelWorldRenderer {
       for (let i = 0; i < WORLD_NPCS.length; i++) {
         const npc = WORLD_NPCS[i];
         const entry = this.npcEntries[i];
-        const nx = entry ? entry.rig.root.position.x : (npc.tx + 0.5) * SIM_TILE_WORLD_UNITS;
-        const nz = entry ? entry.rig.root.position.z : (npc.ty + 0.5) * SIM_TILE_WORLD_UNITS;
-        const ny = (entry ? entry.rig.root.position.y : getGroundHeightAtWorld(nx, nz)) + 1.25;
+        if (!entry || !entry.rig.root.visible) continue;
+        const nx = entry.rig.root.position.x;
+        const nz = entry.rig.root.position.z;
+        const dx = nx - h3x;
+        const dz = nz - h3z;
+        const heroDistSq = dx * dx + dz * dz;
+        if (heroDistSq > 256) continue;
+        const ny = entry.rig.root.position.y + 1.25;
         _toTarget.set(nx - camPos.x, ny - camPos.y, nz - camPos.z);
         const dist3 = _toTarget.length();
-        const heroDist3 = Math.hypot(nx - h3x, nz - h3z);
-        if (heroDist3 > 16 || dist3 < 0.3) continue;
+        if (dist3 < 0.3) continue;
+        const heroDist3 = Math.sqrt(heroDistSq);
         _toTarget.divideScalar(dist3);
         const dot = _toTarget.dot(_camForward);
         if (dot * dist3 > camToHeroAlongRay + 0.1 && dot > 0.94 && dist3 < bestScore) {
@@ -2497,6 +3461,10 @@ export class ThreePixelWorldRenderer {
       if ((e.dungeonId ?? null) !== heroDngId) continue;
       const ex = e.x * SIM_TO_3D;
       const ez = e.y * SIM_TO_3D;
+      const dx = ex - h3x;
+      const dz = ez - h3z;
+      const heroDistSq = dx * dx + dz * dz;
+      if (heroDistSq > 2704) continue;
       const groundY = heroDngId ? 0 : getGroundHeightAtWorld(ex, ez);
       const centerZ =
         (e.z ?? 0) +
@@ -2504,8 +3472,8 @@ export class ThreePixelWorldRenderer {
       const targetY = groundY + centerZ * SIM_TO_3D;
       _toTarget.set(ex - camPos.x, targetY - camPos.y, ez - camPos.z);
       const dist3 = _toTarget.length();
-      const heroDist3 = Math.hypot(ex - h3x, ez - h3z);
-      if (heroDist3 > 52 || dist3 < 0.25) continue;
+      if (dist3 < 0.25) continue;
+      const heroDist3 = Math.sqrt(heroDistSq);
       _toTarget.divideScalar(dist3);
       const dot = _toTarget.dot(_camForward);
       const minDot = e.isBoss || e.isFlying ? 0.915 : 0.955;
@@ -2527,14 +3495,29 @@ export class ThreePixelWorldRenderer {
   }
 
   public resize() {
+    if (!this.resizeDirty) return;
+    this.resizeDirty = false;
     const rect = this.container.getBoundingClientRect();
     const w = Math.max(320, Math.floor(rect.width));
     const h = Math.max(200, Math.floor(rect.height));
-    if (this.renderer.domElement.width !== w || this.renderer.domElement.height !== h) {
+    this.cachedContainerW = w;
+    this.cachedContainerH = h;
+    const pr = this.graphicsParams.pixelRatio;
+    if (
+      this.renderer.domElement.width !== Math.round(w * pr) ||
+      this.renderer.domElement.height !== Math.round(h * pr)
+    ) {
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
+      this.renderer.setPixelRatio(pr);
       this.renderer.setSize(w, h, false);
-      this.composer?.setSize(w, h);
+      if (this.composer) {
+        this.composer.setPixelRatio(pr);
+        this.composer.setSize(w, h);
+        if (this.bloomPass) {
+          this.bloomPass.setSize(Math.max(128, Math.floor(w * 0.5)), Math.max(128, Math.floor(h * 0.5)));
+        }
+      }
       const bokehUniforms = this.bokehPass?.uniforms as Record<string, THREE.IUniform> | undefined;
       if (bokehUniforms?.aspect) {
         bokehUniforms.aspect.value = this.camera.aspect;
@@ -2583,6 +3566,8 @@ export class ThreePixelWorldRenderer {
     const crystalColors = [0xc084fc, 0x38bdf8, 0xe879f9, 0x818cf8];
 
     const inDungeon = this.activeDungeonId !== null;
+    const vegOn = this.graphicsParams.vegetationEnabled;
+    const farVegOn = this.graphicsParams.farVegetationEnabled;
     const minTx = Math.max(0, centerTx - WINDOW_RADIUS);
     const maxTx = Math.min(this.map.width - 1, centerTx + WINDOW_RADIUS);
     const minTy = Math.max(0, centerTy - WINDOW_RADIUS);
@@ -2591,6 +3576,8 @@ export class ThreePixelWorldRenderer {
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
         const tile = this.map.tiles[ty * this.map.width + tx];
+        const tileDist = Math.hypot(tx - centerTx, ty - centerTy);
+        const allowDetailVeg = vegOn && (farVegOn || tileDist <= 15);
         const wx = (tx + 0.5) * SIM_TILE_WORLD_UNITS;
         const wz = (ty + 0.5) * SIM_TILE_WORLD_UNITS;
         const elev = inDungeon ? 0 : getTerrainHeight(wx, wz);
@@ -2612,6 +3599,7 @@ export class ThreePixelWorldRenderer {
           if (inDungeon) {
             addInst('water', wx, -0.34, wz);
           } else if (
+            allowDetailVeg &&
             dBiome === 'lakes' &&
             h % 19 === 0 &&
             Math.hypot(tx - MIRROR_LAKE_LOWER.cx, ty - MIRROR_LAKE_LOWER.cy) <
@@ -2746,7 +3734,10 @@ export class ThreePixelWorldRenderer {
           }
           const scaleJitter = 0.88 + (((tx * 17 + ty * 31) & 7) / 7) * 0.28;
           const rotJ = ((tx * 13 + ty * 7) % 6) * 0.52;
-          if (!inDungeon && (dBiome === 'abyss' || dBiome === 'volcanic')) {
+          const allowTree = farVegOn || tileDist <= 22 || (tx + ty) % 2 === 0;
+          if (!allowTree) {
+            // Skip sparse distant trees on low graphics preset
+          } else if (!inDungeon && (dBiome === 'abyss' || dBiome === 'volcanic')) {
             addInst(
               'deadTree',
               wx,
@@ -2776,28 +3767,32 @@ export class ThreePixelWorldRenderer {
                   ? 0xc29b61
                   : 0xffffff;
               addInst('pineLower', wx, elev + 1.68 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ, pTint);
-              addInst('pineMid', wx, elev + 2.38 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ + 0.35, pTint);
-              addInst('pineTop', wx, elev + 3.01 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ + 0.7, pTint);
+              if (farVegOn || tileDist <= 18) {
+                addInst('pineMid', wx, elev + 2.38 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ + 0.35, pTint);
+                addInst('pineTop', wx, elev + 3.01 * scaleJitter, wz, scaleJitter, scaleJitter, scaleJitter, rotJ + 0.7, pTint);
+              }
             } else {
               const oakTint =
                 dBiome === 'meadows' && h % 5 === 0
                   ? 0xfbcfe8 // Warm sakura/blossom trees scattered in Starter Meadows
                   : oakFoliageVariations[(h >>> 1) % oakFoliageVariations.length];
               addInst('oakCrown', wx, elev + 2.01 * scaleJitter, wz, scaleJitter, scaleJitter * 0.9, scaleJitter, rotJ, oakTint);
-              addInst(
-                'oakCrownSub',
-                wx + Math.cos(rotJ) * 0.52 * scaleJitter,
-                elev + 2.38 * scaleJitter,
-                wz + Math.sin(rotJ) * 0.52 * scaleJitter,
-                scaleJitter,
-                scaleJitter * 0.9,
-                scaleJitter,
-                rotJ + 0.8,
-                oakTint
-              );
+              if (farVegOn || tileDist <= 18) {
+                addInst(
+                  'oakCrownSub',
+                  wx + Math.cos(rotJ) * 0.52 * scaleJitter,
+                  elev + 2.38 * scaleJitter,
+                  wz + Math.sin(rotJ) * 0.52 * scaleJitter,
+                  scaleJitter,
+                  scaleJitter * 0.9,
+                  scaleJitter,
+                  rotJ + 0.8,
+                  oakTint
+                );
+              }
             }
           }
-        } else if (tile === TILE_CRATE || tile === TILE_CHEST) {
+        } else if (tile === TILE_CHEST) {
           if (inDungeon) {
             const bg = zoneBiome;
             const bgTint =
@@ -2868,24 +3863,32 @@ export class ThreePixelWorldRenderer {
         }
 
         if (decor === 'bush') {
-          const bushTint =
-            tile === TILE_FROST
-              ? 0x67a3b8
-              : tile === TILE_RUIN
-              ? 0x5c7d68
-              : dBiome === 'crystals'
-              ? 0x7c6bb0
-              : 0xffffff;
-          const bRot = ((tx * 13 + ty * 7) % 8) * 0.78;
-          addInst('bush', wx, elev + 0.32, wz, 1.05, 0.88, 1.05, bRot, bushTint);
-          addInst('bush', wx + 0.34, elev + 0.22, wz - 0.26, 0.72, 0.64, 0.72, bRot + 1.1, bushTint);
+          if (allowDetailVeg) {
+            const bushTint =
+              tile === TILE_FROST
+                ? 0x67a3b8
+                : tile === TILE_RUIN
+                ? 0x5c7d68
+                : dBiome === 'crystals'
+                ? 0x7c6bb0
+                : 0xffffff;
+            const bRot = ((tx * 13 + ty * 7) % 8) * 0.78;
+            addInst('bush', wx, elev + 0.32, wz, 1.05, 0.88, 1.05, bRot, bushTint);
+            if (farVegOn) {
+              addInst('bush', wx + 0.34, elev + 0.22, wz - 0.26, 0.72, 0.64, 0.72, bRot + 1.1, bushTint);
+            }
+          }
         } else if (decor === 'flower') {
-          const flowerColors = [0xfde047, 0xf472b6, 0x38bdf8, 0xf87171, 0xa78bfa];
-          const col = flowerColors[Math.abs(tx * 7 + ty * 13) % flowerColors.length];
-          addInst('flower', wx - 0.35, elev + 0.12, wz + 0.25, 1, 1, 1, 0, col);
-          addInst('flower', wx + 0.32, elev + 0.12, wz - 0.28, 0.85, 1.1, 0.85, 0.4, col);
-          addInst('flower', wx + 0.08, elev + 0.11, wz + 0.38, 0.78, 0.95, 0.78, 0.9, col);
-          addInst('grassTuft', wx - 0.18, elev + 0.15, wz + 0.14, 1.0, 1.0, 1.0, rotQ, tuftVariations[0]);
+          if (allowDetailVeg) {
+            const flowerColors = [0xfde047, 0xf472b6, 0x38bdf8, 0xf87171, 0xa78bfa];
+            const col = flowerColors[Math.abs(tx * 7 + ty * 13) % flowerColors.length];
+            addInst('flower', wx - 0.35, elev + 0.12, wz + 0.25, 1, 1, 1, 0, col);
+            if (farVegOn) {
+              addInst('flower', wx + 0.32, elev + 0.12, wz - 0.28, 0.85, 1.1, 0.85, 0.4, col);
+              addInst('flower', wx + 0.08, elev + 0.11, wz + 0.38, 0.78, 0.95, 0.78, 0.9, col);
+            }
+            addInst('grassTuft', wx - 0.18, elev + 0.15, wz + 0.14, 1.0, 1.0, 1.0, rotQ, tuftVariations[0]);
+          }
         } else if (
           !decor &&
           (tile === TILE_GRASS || tile === TILE_RUIN || tile === TILE_FROST || tile === TILE_VOLCANIC)
@@ -2902,9 +3905,13 @@ export class ThreePixelWorldRenderer {
               this.map.tiles[(ty - 1) * this.map.width + tx] === TILE_WATER);
 
           if (!inCity && nearWater && h % 2 === 0 && elev > OCEAN_WATER_Y + 0.05) {
-            // Lush shoreline reeds & river cattail grass
-            addInst('grassTuft', wx - 0.28, elev + 0.26, wz + 0.22, 1.35, 1.85, 1.35, rotQ, 0x4d8c46);
-            addInst('grassTuft', wx + 0.24, elev + 0.22, wz - 0.18, 1.15, 1.55, 1.15, rotQ + 0.7, 0x67a846);
+            if (allowDetailVeg) {
+              // Lush shoreline reeds & river cattail grass
+              addInst('grassTuft', wx - 0.28, elev + 0.26, wz + 0.22, 1.35, 1.85, 1.35, rotQ, 0x4d8c46);
+              if (farVegOn) {
+                addInst('grassTuft', wx + 0.24, elev + 0.22, wz - 0.18, 1.15, 1.55, 1.15, rotQ + 0.7, 0x67a846);
+              }
+            }
           } else if (!inCity && h % 21 === 0) {
             const rs = 0.65 + ((h >>> 4) & 7) * 0.11;
             const rTint =
@@ -2928,7 +3935,7 @@ export class ThreePixelWorldRenderer {
               rotQ + 0.4,
               rTint
             );
-          } else if (tile === TILE_GRASS && elev > OCEAN_WATER_Y + 0.35 && h % (inDungeon ? 7 : 3) === 0) {
+          } else if (allowDetailVeg && tile === TILE_GRASS && elev > OCEAN_WATER_Y + 0.35 && h % (inDungeon ? 7 : 3) === 0) {
             const ox = ((h & 7) / 7 - 0.5) * 0.85;
             const oz = (((h >>> 3) & 7) / 7 - 0.5) * 0.85;
             const tTint =
@@ -2936,19 +3943,21 @@ export class ThreePixelWorldRenderer {
                 ? 0xb8964e
                 : tuftVariations[(h >>> 2) % tuftVariations.length];
             addInst('grassTuft', wx + ox, elev + 0.16, wz + oz, 1.05, 1.05, 1.05, rotQ, tTint);
-            addInst('grassTuft', wx + ox + 0.18, elev + 0.14, wz + oz - 0.16, 0.85, 0.9, 0.85, rotQ + 0.9, tTint);
-            if ((h & 1) === 0 && !inDungeon) {
-              addInst('grassTuft', wx - ox * 0.7, elev + 0.13, wz + oz * 0.6, 0.78, 0.85, 0.78, rotQ + 1.8, tTint);
+            if (farVegOn) {
+              addInst('grassTuft', wx + ox + 0.18, elev + 0.14, wz + oz - 0.16, 0.85, 0.9, 0.85, rotQ + 0.9, tTint);
+              if ((h & 1) === 0 && !inDungeon) {
+                addInst('grassTuft', wx - ox * 0.7, elev + 0.13, wz + oz * 0.6, 0.78, 0.85, 0.78, rotQ + 1.8, tTint);
+              }
             }
-          } else if (!inCity && tile === TILE_RUIN && h % 7 === 0) {
+          } else if (allowDetailVeg && !inCity && tile === TILE_RUIN && h % 7 === 0) {
             const ox = ((h & 7) / 7 - 0.5) * 0.75;
             const oz = (((h >>> 3) & 7) / 7 - 0.5) * 0.75;
             addInst('grassTuft', wx + ox, elev + 0.14, wz + oz, 0.9, 0.88, 0.9, rotQ, 0x8c7a58);
-          } else if (!inCity && tile === TILE_FROST && h % 8 === 0) {
+          } else if (allowDetailVeg && !inCity && tile === TILE_FROST && h % 8 === 0) {
             const ox = ((h & 7) / 7 - 0.5) * 0.75;
             const oz = (((h >>> 3) & 7) / 7 - 0.5) * 0.75;
             addInst('grassTuft', wx + ox, elev + 0.14, wz + oz, 0.85, 0.82, 0.85, rotQ, 0x8cc6db);
-          } else if (!inCity && tile === TILE_VOLCANIC && h % 19 === 0) {
+          } else if (allowDetailVeg && !inCity && tile === TILE_VOLCANIC && h % 19 === 0) {
             addInst('bush', wx, elev + 0.24, wz, 0.72, 0.55, 0.72, rotQ, 0x54382e);
           }
         }
@@ -4282,6 +5291,23 @@ export class ThreePixelWorldRenderer {
     activeNpcId: string | null = null,
     voiceListening = false
   ) {
+    const nowWallMs = performance.now();
+    if (this.fpsLastWallMs > 0) {
+      const frameDeltaMs = nowWallMs - this.fpsLastWallMs;
+      // Ignore tab-switch pauses (>250ms) when measuring display FPS
+      if (frameDeltaMs > 0 && frameDeltaMs < 250) {
+        this.fpsAccumMs += frameDeltaMs;
+        this.fpsFrameCount += 1;
+        if (this.fpsAccumMs >= 450) {
+          this.currentFps = Math.max(1, Math.round((this.fpsFrameCount * 1000) / this.fpsAccumMs));
+          this.fpsAccumMs = 0;
+          this.fpsFrameCount = 0;
+        }
+      }
+    }
+    this.fpsLastWallMs = nowWallMs;
+
+    this.renderFrameCount = (this.renderFrameCount + 1) & 0x3fffffff;
     this.resize();
     this.lastSnapshot = snapshot;
 
@@ -4448,10 +5474,14 @@ export class ThreePixelWorldRenderer {
     this.updateDynamicPointLights(snapshot);
     this.updateAmbientParticles(dt, snapshot.time);
 
-    // 2. Update continuous open-world terrain + Ocean + Aurora + Landmarks & Prop Window
+    // 2. Update continuous open-world terrain + Ocean + Aurora + Streamed Sectors
     const inOverworld = this.activeDungeonId === null;
+    const camTx = Math.floor(this.camFocusX / SIM_TILE_WORLD_UNITS);
+    const camTy = Math.floor(this.camFocusZ / SIM_TILE_WORLD_UNITS);
+
     if (inOverworld) {
       this.updateOverworldTerrainWindow(this.camFocusX, this.camFocusZ);
+      this.updateOverworldChunkStreaming(camTx, camTy);
       this.oceanMesh.position.set(this.camFocusX, OCEAN_WATER_Y, this.camFocusZ);
       this.oceanUniforms.uTime.value = snapshot.time;
       this.oceanUniforms.uSkyColor.value.copy(this.skyBiomeColor);
@@ -4460,9 +5490,6 @@ export class ThreePixelWorldRenderer {
       }
       for (let i = 0; i < this.waterfallUniformsList.length; i++) {
         this.waterfallUniformsList[i].uTime.value = snapshot.time;
-      }
-      for (let i = 0; i < this.windmillBladesList.length; i++) {
-        this.windmillBladesList[i].rotation.z += dt * 0.9;
       }
       const auroraTarget =
         this.currentBiome === 'tundra' ||
@@ -4480,26 +5507,13 @@ export class ThreePixelWorldRenderer {
       if (this.auroraMesh.visible) {
         this.auroraMesh.position.set(this.camFocusX, skyGroundY + 46, this.camFocusZ - 115);
       }
-    }
-
-    const camTx = Math.floor(this.camFocusX / SIM_TILE_WORLD_UNITS);
-    const camTy = Math.floor(this.camFocusZ / SIM_TILE_WORLD_UNITS);
-    if (camTx !== this.lastCamTx || camTy !== this.lastCamTy) {
+    } else if (camTx !== this.lastCamTx || camTy !== this.lastCamTy) {
       this.lastCamTx = camTx;
       this.lastCamTy = camTy;
       this.rebuildTerrainWindow(camTx, camTy);
     }
 
-    const CULL_R = 96;
-    for (let i = 0; i < this.staticCulledEntries.length; i++) {
-      const se = this.staticCulledEntries[i];
-      se.obj.visible =
-        inOverworld &&
-        Math.abs(se.wx - this.camFocusX) < CULL_R &&
-        Math.abs(se.wz - this.camFocusZ) < CULL_R;
-    }
-
-    if (this.waterInst) {
+    if (this.waterInst && !inOverworld) {
       this.waterInst.position.y = Math.sin(snapshot.time * 2.4) * 0.035;
     }
     if (this.waterPbrMaps) {
@@ -4507,9 +5521,8 @@ export class ThreePixelWorldRenderer {
       this.waterPbrMaps.map.offset.y = (this.waterPbrMaps.map.offset.y + dt * 0.028) % 1;
       this.waterPbrMaps.bumpMap.offset.copy(this.waterPbrMaps.map.offset);
     }
-    if (this.lavaInst) {
-      const m = this.lavaInst.material as THREE.MeshStandardMaterial;
-      m.emissiveIntensity = 0.8 + Math.sin(snapshot.time * 3.8) * 0.22;
+    if (this.sharedLavaMat) {
+      this.sharedLavaMat.emissiveIntensity = 0.8 + Math.sin(snapshot.time * 3.8) * 0.22;
     }
     if (this.lavaPbrMaps) {
       this.lavaPbrMaps.map.offset.x = (this.lavaPbrMaps.map.offset.x + dt * 0.02) % 1;
@@ -4517,59 +5530,140 @@ export class ThreePixelWorldRenderer {
       this.lavaPbrMaps.bumpMap.offset.copy(this.lavaPbrMaps.map.offset);
     }
 
-    // 3. Spin visible Waystones & Shrines (Overworld only)
-    if (inOverworld) {
-      for (const wg of this.waystoneGroups) {
-        if (!wg.group.visible) continue;
-        wg.group.children.forEach((c) => {
-          if (c.userData.spinCrystal) {
-            c.rotation.y = snapshot.time * 1.6;
-            c.position.y = 2.75 + Math.sin(snapshot.time * 3) * 0.12;
-          }
-        });
-      }
-      for (const [key, entry] of this.shrineEntries) {
-        if (Math.abs(entry.wx - this.camFocusX) > CULL_R || Math.abs(entry.wz - this.camFocusZ) > CULL_R) continue;
-        const onCd = (snapshot.shrineCooldowns[key] ?? 0) > 0;
-        entry.crystal.rotation.y = snapshot.time * (onCd ? 0.4 : 2.1);
-        entry.crystal.position.y = 1.85 + Math.sin(snapshot.time * 3.4) * 0.1;
-        const mat = entry.crystal.material as THREE.MeshStandardMaterial;
-        mat.emissiveIntensity = onCd ? 0.15 : 1.5;
+    // 3. Spin visible Waystones, Signposts, Windmills, Border Gates & Shrines (Visible chunks only)
+    const chestsLen = snapshot.openedChests.length;
+    const chestsLast = chestsLen > 0 ? snapshot.openedChests[chestsLen - 1] : '';
+    if (chestsLen !== this.cachedOpenedChestsLen || chestsLast !== this.cachedOpenedChestsLast) {
+      this.cachedOpenedChestsLen = chestsLen;
+      this.cachedOpenedChestsLast = chestsLast;
+      this.cachedOpenedChestSet.clear();
+      for (let i = 0; i < chestsLen; i++) {
+        this.cachedOpenedChestSet.add(snapshot.openedChests[i]);
       }
     }
-
-    // 4. Sync Crates & Chests (Overworld or active Dungeon floor)
-    const brokenSet = new Set(snapshot.brokenCrates);
-    const openedSet = new Set(snapshot.openedChests);
+    const openedSet = this.cachedOpenedChestSet;
     if (inOverworld) {
-      for (const [key, entry] of this.crateMeshes) {
-        const near = Math.abs(entry.wx - this.camFocusX) < CULL_R && Math.abs(entry.wz - this.camFocusZ) < CULL_R;
-        entry.mesh.visible = near && !brokenSet.has(key);
-      }
-      for (const [key, pair] of this.chestGroups) {
-        const near = Math.abs(pair.wx - this.camFocusX) < CULL_R && Math.abs(pair.wz - this.camFocusZ) < CULL_R;
-        if (!near) {
-          pair.closed.visible = false;
-          pair.open.visible = false;
-        } else {
-          const opened = openedSet.has(key);
+      for (let cIdx = 0; cIdx < this.visibleChunks.length; cIdx++) {
+        const chunk = this.visibleChunks[cIdx];
+        for (let i = 0; i < chunk.windmillBlades.length; i++) {
+          chunk.windmillBlades[i].rotation.z += dt * 0.9;
+        }
+        for (const wg of chunk.waystones) {
+          wg.children.forEach((c) => {
+            if (c.userData.spinCrystal) {
+              c.rotation.y = snapshot.time * 1.6;
+              c.position.y = 2.75 + Math.sin(snapshot.time * 3) * 0.12;
+            }
+          });
+        }
+        for (const sg of chunk.signposts) {
+          sg.children.forEach((c) => {
+            if (c.userData.spinCrystal) {
+              c.rotation.y = snapshot.time * 2.2;
+              c.position.y = 3.85 + Math.sin(snapshot.time * 3.2) * 0.08;
+            }
+          });
+        }
+        for (const rig of chunk.borderGates) {
+          const unlocked = leadHero ? isRegionUnlockedForPlayer(leadHero, rig.gate.toBiome) : false;
+          if (rig.unlocked !== unlocked) {
+            rig.unlocked = unlocked;
+            rig.barrierMesh.visible = !unlocked;
+            rig.signSprite.material.map = unlocked ? rig.unlockedSignTex : rig.lockedSignTex;
+            rig.signSprite.material.needsUpdate = true;
+            rig.barrierMat.map = unlocked ? rig.unlockedBarrierTex : rig.lockedBarrierTex;
+            rig.barrierMat.opacity = unlocked ? 0.22 : 0.76;
+            rig.barrierMat.needsUpdate = true;
+            rig.barrierLight.color.setHex(unlocked ? 0x10b981 : 0xef4444);
+            rig.barrierLight.intensity = unlocked ? 2.6 : 4.5;
+            for (const cry of rig.crystals) {
+              const cm = cry.material as THREE.MeshStandardMaterial;
+              cm.color.setHex(unlocked ? 0x34d399 : 0xef4444);
+              cm.emissive.setHex(unlocked ? 0x10b981 : 0xdc2626);
+            }
+          }
+          if (rig.barrierMesh.visible && rig.barrierMat.map) {
+            rig.barrierMat.map.offset.y = (rig.barrierMat.map.offset.y - dt * 0.12) % 1;
+          }
+          for (const cry of rig.crystals) {
+            cry.rotation.y = snapshot.time * 2.5;
+            cry.position.y = 9.3 + Math.sin(snapshot.time * 3.5 + cry.position.x) * 0.12;
+          }
+          for (const fl of rig.brazierFlames) {
+            const flick = 0.9 + Math.sin(snapshot.time * 14 + fl.position.x) * 0.15;
+            fl.scale.set(flick, 0.9 + Math.cos(snapshot.time * 18 + fl.position.x) * 0.2, flick);
+          }
+        }
+        for (const sh of chunk.shrines) {
+          const onCd = (snapshot.shrineCooldowns[sh.key] ?? 0) > 0;
+          sh.crystal.rotation.y = snapshot.time * (onCd ? 0.4 : 2.1);
+          sh.crystal.position.y = 1.85 + Math.sin(snapshot.time * 3.4) * 0.1;
+          const mat = sh.crystal.material as THREE.MeshStandardMaterial;
+          mat.emissiveIntensity = onCd ? 0.15 : 1.5;
+        }
+        for (const pair of chunk.chests) {
+          const opened = openedSet.has(pair.key);
           pair.closed.visible = !opened;
           pair.open.visible = opened;
         }
       }
     } else {
-      for (const [key, entry] of this.dungeonCrateMeshes) {
-        entry.mesh.visible = !brokenSet.has(key);
-      }
       for (const [key, pair] of this.dungeonChestGroups) {
         const opened = openedSet.has(key);
         pair.closed.visible = !opened;
         pair.open.visible = opened;
       }
+      if (this.dungeonBossChest) {
+        const bc = this.dungeonBossChest;
+        const activeDng = this.activeDungeonId
+          ? snapshot.dungeons.find((d) => d.id === this.activeDungeonId)
+          : undefined;
+        const opened = openedSet.has(bc.fullKey) || Boolean(activeDng?.bossChestOpened);
+        const unlocked = Boolean(activeDng?.bossChestUnlocked);
+        if (unlocked && !bc.unlocked) {
+          bc.unlocked = true;
+          bc.rig.sealGroup.visible = false;
+          bc.rig.lockGemMat.color.setHex(0xfef08a);
+          bc.rig.lockGemMat.emissive.setHex(0xfbbf24);
+          bc.rig.trimMat.emissiveIntensity = 1.25;
+          (bc.rig.auraRing.material as THREE.MeshBasicMaterial).color.setHex(0xfbbf24);
+          const spMat = bc.labelSprite.material as THREE.SpriteMaterial;
+          spMat.map = bc.unlockedTexture;
+          spMat.needsUpdate = true;
+          const img = bc.unlockedTexture.image as HTMLCanvasElement | undefined;
+          if (img && img.height > 0) {
+            bc.labelSprite.scale.set(0.56 * (img.width / img.height), 0.56, 1);
+          }
+          for (let k = 0; k < 28; k++) {
+            const ang = (k / 28) * Math.PI * 2;
+            this.emitSpark(
+              bc.wx + Math.cos(ang) * 0.5,
+              1.1,
+              bc.wz + Math.sin(ang) * 0.5,
+              Math.cos(ang) * 3.5,
+              1.6 + Math.random() * 2.2,
+              Math.sin(ang) * 3.5,
+              0xfbbf24,
+              0.42,
+              0.75
+            );
+          }
+          this.spawnShockwave(bc.wx, 0.3, bc.wz, 0xfbbf24, 3.8);
+        }
+        bc.rig.closed.visible = !opened;
+        bc.rig.open.visible = opened;
+        if (!opened) {
+          if (!bc.unlocked) {
+            bc.rig.sealGroup.rotation.y = snapshot.time * 0.9;
+          }
+          const auraPulse = 1 + Math.sin(snapshot.time * 3.5) * 0.08;
+          bc.rig.auraRing.scale.setScalar(auraPulse);
+        }
+      }
       for (let t = 0; t < this.dungeonTorchEntries.length; t++) {
         const torch = this.dungeonTorchEntries[t];
         const nearTorch =
-          Math.abs(torch.wx - this.camFocusX) < CULL_R && Math.abs(torch.wz - this.camFocusZ) < CULL_R;
+          Math.abs(torch.wx - this.camFocusX) < 105 && Math.abs(torch.wz - this.camFocusZ) < 105;
         torch.group.visible = nearTorch;
         if (nearTorch) {
           const flick = 0.9 + Math.sin(snapshot.time * 16 + torch.seed) * 0.16;
@@ -4583,30 +5677,105 @@ export class ThreePixelWorldRenderer {
       }
     }
 
-    // 5. Sync NPCs (Overworld only)
+    // 5. Async NPC streaming + Total CPU/GPU Freeze beyond 60u (NEVER deleted; <25u nameplates; 2-frame animation budget)
+    const NPC_FREEZE_DIST_SQ = 60 * 60;
+    const NPC_STREAM_DIST_SQ = 72 * 72;
+    const NPC_LABEL_DIST_SQ = 25 * 25;
+    const NPC_TALK_DIST_SQ = 5.5 * 5.5;
+    const frameBudgetEnd = performance.now() + 2.8;
+    let npcsBuiltThisFrame = 0;
+    while (this.pendingNpcs.length > 0 && npcsBuiltThisFrame < 2 && performance.now() < frameBudgetEnd) {
+      let pickIdx = -1;
+      for (let k = 0; k < this.pendingNpcs.length; k++) {
+        const cand = this.pendingNpcs[k];
+        const dx = (cand.npc.tx + 0.5) * SIM_TILE_WORLD_UNITS - this.camFocusX;
+        const dz = (cand.npc.ty + 0.5) * SIM_TILE_WORLD_UNITS - this.camFocusZ;
+        if (dx * dx + dz * dz <= NPC_STREAM_DIST_SQ) {
+          pickIdx = k;
+          break;
+        }
+      }
+      if (pickIdx === -1) break;
+      const [next] = this.pendingNpcs.splice(pickIdx, 1);
+      if (next) {
+        this.buildQueuedNpc(next.npc, next.idx);
+        npcsBuiltThisFrame++;
+      }
+    }
+
+    const refHeroX = leadHero ? leadHero.x * SIM_TO_3D : this.camFocusX;
+    const refHeroZ = leadHero ? leadHero.y * SIM_TO_3D : this.camFocusZ;
+    const updateLabelsFrame = this.renderFrameCount % 3 === 0;
+    const t = snapshot.time;
+    const animDt = dt * 2;
+
     for (let i = 0; i < WORLD_NPCS.length; i++) {
       const npc = WORLD_NPCS[i];
       const entry = this.npcEntries[i];
       if (!entry) continue;
       const rig = entry.rig;
+      if (!inOverworld) {
+        rig.root.visible = false;
+        continue;
+      }
+
       const homeWx = (npc.tx + 0.5) * SIM_TILE_WORLD_UNITS;
       const homeWz = (npc.ty + 0.5) * SIM_TILE_WORLD_UNITS;
-      const nearNpc =
-        inOverworld &&
-        Math.abs(homeWx - this.camFocusX) < CULL_R &&
-        Math.abs(homeWz - this.camFocusZ) < CULL_R;
-      rig.root.visible = nearNpc;
-      if (!nearNpc) continue;
-
-      const t = snapshot.time;
-      const isTalking = activeNpcId === npc.id;
-      let distToHero = Infinity;
-      if (leadHero) {
-        const dx = leadHero.x * SIM_TO_3D - rig.root.position.x;
-        const dz = leadHero.y * SIM_TO_3D - rig.root.position.z;
-        distToHero = Math.hypot(dx, dz);
+      const dxFocus = homeWx - this.camFocusX;
+      const dzFocus = homeWz - this.camFocusZ;
+      if (dxFocus * dxFocus + dzFocus * dzFocus > NPC_FREEZE_DIST_SQ) {
+        rig.root.visible = false;
+        continue;
       }
-      const isNear = distToHero < 5.5;
+
+      rig.root.visible = true;
+
+      const dxHero = refHeroX - rig.root.position.x;
+      const dzHero = refHeroZ - rig.root.position.z;
+      const heroDistSq = dxHero * dxHero + dzHero * dzHero;
+      const isTalking = activeNpcId === npc.id;
+      const isNear = heroDistSq < NPC_TALK_DIST_SQ;
+
+      // Update floating nameplates/icons strictly within <25 units and throttled every 3 frames
+      if (updateLabelsFrame || isTalking || isNear !== entry.wasNear) {
+        const showLabel = heroDistSq <= NPC_LABEL_DIST_SQ;
+        entry.nameSprite.visible = showLabel;
+        if (entry.guildIconSprite) {
+          entry.guildIconSprite.visible = showLabel;
+        }
+        let badge: '!' | '?' | null = null;
+        if (showLabel && leadHero && npc.questIds.length > 0) {
+          for (let qIdx = 0; qIdx < npc.questIds.length; qIdx++) {
+            const qId = npc.questIds[qIdx];
+            const active = leadHero.activeQuests.find((q) => q.questId === qId);
+            if (active?.completed) {
+              badge = '?';
+              break;
+            }
+            const qDef = getQuestById(qId);
+            if (
+              qDef &&
+              !active &&
+              !leadHero.completedQuestIds.includes(qId) &&
+              leadHero.level >= qDef.minLevel
+            ) {
+              badge = '!';
+            }
+          }
+        }
+        entry.cachedBadge = badge;
+        if (rig.questBadge) {
+          rig.questBadge.visible = showLabel && badge !== null;
+        }
+        if (rig.talkRing) {
+          rig.talkRing.visible = isTalking || isNear;
+        }
+      }
+
+      // Staggered Animation Budget: animate visible NPCs every 2 frames (half CPU bone overhead)
+      if ((this.renderFrameCount & 1) !== (i & 1)) {
+        continue;
+      }
 
       // Ambient villagers gently stroll around their home tile unless speaking
       let posWx = homeWx;
@@ -4622,17 +5791,19 @@ export class ThreePixelWorldRenderer {
         let diff = walkYaw - entry.yawCurrent;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        entry.yawCurrent += diff * Math.min(1, dt * 4);
+        entry.yawCurrent += diff * Math.min(1, animDt * 4);
         rig.bodyGroup.rotation.y = entry.yawCurrent;
+        rig.root.position.set(posWx, this.getActiveGroundY(posWx, posWz), posWz);
+      } else {
+        rig.root.position.set(homeWx, entry.lastGroundY, homeWz);
       }
 
-      rig.root.position.set(posWx, this.getActiveGroundY(posWx, posWz), posWz);
-      for (let c = 0; c < rig.root.children.length; c++) {
-        const ch = rig.root.children[c];
-        if (ch.userData?.floatingBook) {
-          ch.position.y = 1.38 + Math.sin(t * 2.6 + npc.tx * 0.5) * 0.08;
-          ch.rotation.y = t * 0.85 + npc.ty;
-        }
+      if (entry.floatingBook) {
+        entry.floatingBook.position.y = 1.38 + Math.sin(t * 2.6 + npc.tx * 0.5) * 0.08;
+        entry.floatingBook.rotation.y = t * 0.85 + npc.ty;
+      }
+      if (entry.guildIconSprite && entry.guildIconSprite.visible) {
+        entry.guildIconSprite.position.y = 3.06 + Math.sin(t * 2.8 + npc.tx * 0.4) * 0.08;
       }
 
       if (strolling) {
@@ -4662,44 +5833,29 @@ export class ThreePixelWorldRenderer {
         );
       }
 
-      let badge: '!' | '?' | null = null;
-      if (leadHero) {
-        for (const qId of npc.questIds) {
-          const active = leadHero.activeQuests.find((q) => q.questId === qId);
-          if (active?.completed) {
-            badge = '?';
-            break;
-          }
-          const qDef = getQuestById(qId);
-          if (
-            qDef &&
-            !active &&
-            !leadHero.completedQuestIds.includes(qId) &&
-            leadHero.level >= qDef.minLevel
-          ) {
-            badge = '!';
-          }
-        }
-      }
-
-      if (leadHero && distToHero < 14 && !strolling) {
-        const dx = leadHero.x * SIM_TO_3D - rig.root.position.x;
-        const dz = leadHero.y * SIM_TO_3D - rig.root.position.z;
-        const targetYaw = Math.atan2(dx, dz);
+      if (leadHero && heroDistSq < 196 && !strolling) {
+        const targetYaw = Math.atan2(dxHero, dzHero);
         let diff = targetYaw - entry.yawCurrent;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        entry.yawCurrent += diff * Math.min(1, dt * 8);
+        entry.yawCurrent += diff * Math.min(1, animDt * 8);
         rig.bodyGroup.rotation.y = entry.yawCurrent;
         rig.headGroup.rotation.y = 0;
+      } else if (npc.role === 'guild_registrar' && !strolling) {
+        let diff = 0 - entry.yawCurrent;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        entry.yawCurrent += diff * Math.min(1, animDt * 4);
+        rig.bodyGroup.rotation.y = entry.yawCurrent;
       }
 
       if (isNear && !entry.wasNear) {
         entry.greetTimer = 1.15;
       }
       entry.wasNear = isNear;
-      entry.greetTimer = Math.max(0, entry.greetTimer - dt);
+      entry.greetTimer = Math.max(0, entry.greetTimer - animDt);
 
+      const badge = entry.cachedBadge;
       if (isTalking) {
         rig.rightArm.rotation.x = -0.82 + Math.sin(t * 6.5) * 0.34;
         rig.rightArm.rotation.z = 0.25 + Math.cos(t * 5.2) * 0.14;
@@ -4710,7 +5866,7 @@ export class ThreePixelWorldRenderer {
         rig.rightArm.rotation.x = -2.15 + wave * 0.32;
         rig.rightArm.rotation.z = 0.48 + wave * 0.22;
         rig.headGroup.rotation.x = -0.08 + Math.sin(t * 6) * 0.08;
-      } else if (badge && distToHero < 12) {
+      } else if (badge && heroDistSq < 144) {
         const cycle = (t + npc.tx * 0.37) % 3.2;
         if (cycle < 1.1) {
           const beckon = Math.sin(cycle * 9);
@@ -4719,26 +5875,20 @@ export class ThreePixelWorldRenderer {
         }
       }
 
-      if (rig.talkRing) {
-        rig.talkRing.visible = isTalking || isNear;
-        if (rig.talkRing.visible) {
-          const pulse = 1 + Math.sin(t * (isTalking ? 8 : 4)) * 0.08;
-          rig.talkRing.scale.setScalar(pulse);
-          (rig.talkRing.material as THREE.MeshBasicMaterial).color.setHex(
-            isTalking ? 0xfbbf24 : 0x34d399
-          );
-        }
+      if (rig.talkRing?.visible) {
+        const pulse = 1 + Math.sin(t * (isTalking ? 8 : 4)) * 0.08;
+        rig.talkRing.scale.setScalar(pulse);
+        (rig.talkRing.material as THREE.MeshBasicMaterial).color.setHex(
+          isTalking ? 0xfbbf24 : 0x34d399
+        );
       }
 
-      if (rig.questBadge) {
-        rig.questBadge.visible = badge !== null;
-        if (badge) {
-          rig.questBadge.rotation.y = t * 2.5;
-          rig.questBadge.position.y = 2.75 + Math.sin(t * 4) * 0.1;
-          const m = rig.questBadge.material as THREE.MeshStandardMaterial;
-          m.color.setHex(badge === '?' ? 0x34d399 : 0xfbbf24);
-          m.emissive.setHex(badge === '?' ? 0x10b981 : 0xf59e0b);
-        }
+      if (rig.questBadge?.visible && badge) {
+        rig.questBadge.rotation.y = t * 2.5;
+        rig.questBadge.position.y = 2.75 + Math.sin(t * 4) * 0.1;
+        const m = rig.questBadge.material as THREE.MeshStandardMaterial;
+        m.color.setHex(badge === '?' ? 0x34d399 : 0xfbbf24);
+        m.emissive.setHex(badge === '?' ? 0x10b981 : 0xf59e0b);
       }
     }
 
@@ -4751,7 +5901,7 @@ export class ThreePixelWorldRenderer {
     this.syncEnemies(snapshot, dt);
 
     // 8. Sync Ground Loot & Wild Herbs
-    this.syncLoot(snapshot);
+    this.syncLoot(snapshot, dt);
     this.syncHerbs(snapshot);
 
     // 9. Sync Projectiles, Ground Zones, Continuous Beams & Visual Effects
@@ -4764,8 +5914,8 @@ export class ThreePixelWorldRenderer {
     this.syncAimingReticle(leadHero, aimWorld, snapshot.time);
     this.updateDynamicParticlesAndShockwaves(dt, snapshot.time);
 
-    // 11. Render Frame (with 2010-2015 Bloom + Depth-of-Field Composer on hardware WebGL)
-    if (this.composer && !this.isSoftwareGl) {
+    // 11. Render Frame (Composer with Bloom when enabled, or direct render)
+    if (this.composer && this.graphicsParams.bloomEnabled) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -4778,13 +5928,16 @@ export class ThreePixelWorldRenderer {
     dt: number,
     aimWorld: { x: number; y: number; z?: number } | null
   ) {
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     const primaryId = localPlayerIds[0];
     let primaryStaffLightActive = false;
+    let remoteBuildsThisFrame = 0;
 
     for (const p of snapshot.players) {
       activeIds.add(p.id);
       const localSlot = localPlayerIds.indexOf(p.id);
+      const isLocalPlayer = localSlot !== -1;
       const isPrimaryLocal = p.id === primaryId;
       const isPrimaryFps = isPrimaryLocal && this.viewMode === 'first';
       const armorKey = getArmorVisualKey(p.equipment.armor);
@@ -4796,13 +5949,20 @@ export class ThreePixelWorldRenderer {
       let entry = this.playerEntries.get(p.id);
 
       if (!entry || entry.slotTag !== slotTag) {
+        if (!entry && !isLocalPlayer && remoteBuildsThisFrame >= 2) {
+          // Stream remote city/party heroes smoothly across frames instead of blocking on one frame
+          continue;
+        }
         if (entry) {
           this.scene.remove(entry.rig.root);
           disposeGroupMaterials(entry.rig.root);
-          this.scene.remove(entry.worldSigil);
-          disposeVfxGroup(entry.worldSigil);
-          (entry.hpSprite.material as THREE.SpriteMaterial).map?.dispose();
-          entry.hpSprite.material.dispose();
+          if (entry.worldSigil) {
+            this.vfxPools.releaseCastSigil(entry.worldSigil);
+          }
+          this.safeDisposeSpriteMap(entry.hpSprite);
+        }
+        if (!isLocalPlayer) {
+          remoteBuildsThisFrame++;
         }
         const rig = createStylizedHero(
           p.classId,
@@ -4814,13 +5974,11 @@ export class ThreePixelWorldRenderer {
           p.equipment.shield,
           p.equipment.boots
         );
-        const worldSigil = buildCastSigilGroup(0x38bdf8, 1.0);
-        worldSigil.visible = false;
-        this.scene.add(worldSigil);
+        const initHpQ = Math.round((p.hp / Math.max(1, p.maxHp)) * 50);
         const { texture, aspect } = createNameHpBarTexture(
           p.name,
           localSlot === 1 ? '#fde68a' : '#e6edf3',
-          p.hp / p.maxHp,
+          p.hp / Math.max(1, p.maxHp),
           localSlot === 1 ? '#fbbf24' : '#10b981'
         );
         const hpSprite = new THREE.Sprite(
@@ -4830,11 +5988,14 @@ export class ThreePixelWorldRenderer {
         hpSprite.position.set(0, 2.68, 0);
         rig.root.add(hpSprite);
         this.scene.add(rig.root);
+        const initX = p.x * SIM_TO_3D;
+        const initZ = p.y * SIM_TO_3D;
+        const initY = this.getActiveGroundY(initX, initZ) + (p.z ?? 0) * SIM_TO_3D;
         entry = {
           rig,
-          worldSigil,
+          worldSigil: null,
           hpSprite,
-          lastHpKey: `${p.name}:${Math.round(p.hp)}:${p.maxHp}`,
+          lastHpKey: `${p.name}:${initHpQ}`,
           slotTag,
           prevBasicCd: p.basicCooldown,
           prevPotionCd: p.potionCooldown,
@@ -4866,6 +6027,9 @@ export class ThreePixelWorldRenderer {
           castSecondaryHex: COMBAT_ELEMENT_PALETTES.ice.secondaryHex,
           lastSimX: p.x,
           lastSimY: p.y,
+          renderX: initX,
+          renderY: initY,
+          renderZ: initZ,
           pendingSkillVfxTrigger: false,
           auraEmitAcc: 0,
         };
@@ -4893,17 +6057,37 @@ export class ThreePixelWorldRenderer {
       const rig = entry.rig;
       if (p.respawnTimer > 0 || (p.activeDungeonId ?? null) !== this.activeDungeonId) {
         rig.root.visible = false;
-        entry.worldSigil.visible = false;
+        if (entry.worldSigil) {
+          this.vfxPools.releaseCastSigil(entry.worldSigil);
+          entry.worldSigil = null;
+        }
         continue;
       }
       rig.root.visible = true;
-      const px3 = p.x * SIM_TO_3D;
-      const pz3 = p.y * SIM_TO_3D;
-      const pyG = this.getActiveGroundY(px3, pz3);
+      const targetPx3 = p.x * SIM_TO_3D;
+      const targetPz3 = p.y * SIM_TO_3D;
+      const pyG = this.getActiveGroundY(targetPx3, targetPz3);
       const jumpY3 = (p.z ?? 0) * SIM_TO_3D;
-      rig.root.position.set(px3, pyG + jumpY3, pz3);
+      const targetPy3 = pyG + jumpY3;
+
+      if (
+        isLocalPlayer ||
+        Math.hypot(targetPx3 - entry.renderX, targetPz3 - entry.renderZ) > 10
+      ) {
+        entry.renderX = targetPx3;
+        entry.renderY = targetPy3;
+        entry.renderZ = targetPz3;
+      } else {
+        entry.renderX = THREE.MathUtils.damp(entry.renderX, targetPx3, 18, dt);
+        entry.renderY = THREE.MathUtils.damp(entry.renderY, targetPy3, 20, dt);
+        entry.renderZ = THREE.MathUtils.damp(entry.renderZ, targetPz3, 18, dt);
+      }
+      const px3 = entry.renderX;
+      const pz3 = entry.renderZ;
+      rig.root.position.set(px3, entry.renderY, pz3);
 
       this.animatePlayerRig(p, entry, dt, snapshot.time, isPrimaryLocal);
+      let rigMatrixUpdated = false;
 
       if (isPrimaryLocal) {
         if (entry.handSigilFade > 0.02) {
@@ -4929,7 +6113,10 @@ export class ThreePixelWorldRenderer {
           } else {
             const rigNode = useWep && rig.weaponSigil ? rig.weaponSigil : rig.castSigil;
             if (rigNode) {
-              rig.root.updateMatrixWorld(true);
+              if (!rigMatrixUpdated) {
+                rig.root.updateMatrixWorld(true);
+                rigMatrixUpdated = true;
+              }
               rigNode.getWorldPosition(_tmpV3);
               this.heroCastLight.position.copy(_tmpV3);
             } else {
@@ -4964,7 +6151,10 @@ export class ThreePixelWorldRenderer {
             .addScaledVector(_camForward, 0.72);
           this.heroStaffLight.position.y -= 0.14;
         } else {
-          rig.root.updateMatrixWorld(true);
+          if (!rigMatrixUpdated) {
+            rig.root.updateMatrixWorld(true);
+            rigMatrixUpdated = true;
+          }
           rig.staffTipAnchor.getWorldPosition(_tmpV3);
           this.heroStaffLight.position.copy(_tmpV3);
         }
@@ -4974,10 +6164,14 @@ export class ThreePixelWorldRenderer {
       entry.auraEmitAcc += dt;
       if (entry.auraEmitAcc >= 0.065) {
         entry.auraEmitAcc = 0;
-        const distCam = Math.hypot(px3 - this.camFocusX, pz3 - this.camFocusZ);
-        if (distCam < 38) {
+        const cdx = px3 - this.camFocusX;
+        const cdz = pz3 - this.camFocusZ;
+        if (cdx * cdx + cdz * cdz < 1444) {
           if (rig.staffTipAnchor && !isPrimaryFps) {
-            rig.root.updateMatrixWorld(true);
+            if (!rigMatrixUpdated) {
+              rig.root.updateMatrixWorld(true);
+              rigMatrixUpdated = true;
+            }
             rig.staffTipAnchor.getWorldPosition(_tmpV3);
             this.emitSpark(
               _tmpV3.x + (Math.random() - 0.5) * 0.22,
@@ -5046,9 +6240,16 @@ export class ThreePixelWorldRenderer {
           (sKind === 'shield' || sKind === 'team_shield' || sKind === 'dash_strike');
 
         if (placement !== 'sky' && !atTargetGround && !isForwardAura) {
-          entry.worldSigil.visible = false;
+          if (entry.worldSigil) {
+            this.vfxPools.releaseCastSigil(entry.worldSigil);
+            entry.worldSigil = null;
+          }
         } else {
-          entry.worldSigil.visible = true;
+          if (!entry.worldSigil) {
+            entry.worldSigil = this.vfxPools.acquireCastSigil();
+          }
+          const sigil = entry.worldSigil;
+          sigil.visible = true;
           const profRange = activeSk?.effectProfile.range ?? 200;
           const profRadius = activeSk?.effectProfile.radius ?? 90;
           const flen = Math.hypot(p.facingX, p.facingY) || 1;
@@ -5081,33 +6282,33 @@ export class ThreePixelWorldRenderer {
             const cgY = sKind === 'revive_nova' ? pyG : tyG;
             const skyH = sKind === 'revive_nova' ? 6.2 : 9.8;
             const skyScale = (sKind === 'meteor' ? 4.4 : 3.4) * scaleBoost;
-            entry.worldSigil.position.set(cx, cgY + skyH, cz);
-            entry.worldSigil.rotation.set(-Math.PI / 2, 0, 0);
-            entry.worldSigil.scale.setScalar(skyScale);
+            sigil.position.set(cx, cgY + skyH, cz);
+            sigil.rotation.set(-Math.PI / 2, 0, 0);
+            sigil.scale.setScalar(skyScale);
           } else if (atTargetGround) {
             const gScale = Math.max(2.2, profRadius * SIM_TO_3D * 0.95) * scaleBoost;
-            entry.worldSigil.position.set(tx3, tyG + 0.14, tz3);
-            entry.worldSigil.rotation.set(-Math.PI / 2, 0, 0);
-            entry.worldSigil.scale.setScalar(gScale);
+            sigil.position.set(tx3, tyG + 0.14, tz3);
+            sigil.rotation.set(-Math.PI / 2, 0, 0);
+            sigil.scale.setScalar(gScale);
           } else if (sKind === 'shield' || sKind === 'team_shield') {
             const yawUse = isPrimaryLocal ? this.yaw : Math.atan2(fxN, fyN);
             const fwdX = isPrimaryLocal ? -Math.sin(this.yaw) : fxN;
             const fwdZ = isPrimaryLocal ? -Math.cos(this.yaw) : fyN;
-            entry.worldSigil.position.set(
+            sigil.position.set(
               px3 + fwdX * (isPrimaryLocal ? 1.05 : 0.95),
               pyG + jumpY3 + 1.28,
               pz3 + fwdZ * (isPrimaryLocal ? 1.05 : 0.95)
             );
-            entry.worldSigil.rotation.set(0, yawUse, 0);
-            entry.worldSigil.scale.setScalar(1.38 * scaleBoost);
+            sigil.rotation.set(0, yawUse, 0);
+            sigil.scale.setScalar(1.38 * scaleBoost);
           } else {
-            entry.worldSigil.position.set(px3 - fxN * 0.65, pyG + jumpY3 + 1.15, pz3 - fyN * 0.65);
-            entry.worldSigil.rotation.set(0, Math.atan2(fxN, fyN), 0);
-            entry.worldSigil.scale.setScalar(1.4 * scaleBoost);
+            sigil.position.set(px3 - fxN * 0.65, pyG + jumpY3 + 1.15, pz3 - fyN * 0.65);
+            sigil.rotation.set(0, Math.atan2(fxN, fyN), 0);
+            sigil.scale.setScalar(1.4 * scaleBoost);
           }
 
           updateCastSigilGroup(
-            entry.worldSigil,
+            sigil,
             sCol,
             snapshot.time,
             isReady || isReleasing,
@@ -5116,8 +6317,9 @@ export class ThreePixelWorldRenderer {
             releaseFade
           );
         }
-      } else {
-        entry.worldSigil.visible = false;
+      } else if (entry.worldSigil) {
+        this.vfxPools.releaseCastSigil(entry.worldSigil);
+        entry.worldSigil = null;
       }
 
       if (isPrimaryFps) {
@@ -5146,22 +6348,25 @@ export class ThreePixelWorldRenderer {
             ? 'LISTO'
             : 'RECITANDO'
           : undefined;
-        const hpKey = `${p.name}:${Math.round(p.hp)}:${p.maxHp}:${statusText ?? ''}`;
+        const hpQ = Math.round((p.hp / Math.max(1, p.maxHp)) * 50);
+        const hpKey = `${p.name}:${hpQ}:${statusText ?? ''}`;
         if (hpKey !== entry.lastHpKey) {
           entry.lastHpKey = hpKey;
-          const { texture, aspect } = createNameHpBarTexture(
+          const sm = entry.hpSprite.material as THREE.SpriteMaterial;
+          const res = updateOrCreateNameHpBarTexture(
+            sm.map,
             p.name,
             localSlot === 1 ? '#fde68a' : '#e6edf3',
-            p.hp / p.maxHp,
+            p.hp / Math.max(1, p.maxHp),
             localSlot === 1 ? '#fbbf24' : '#10b981',
             statusText
           );
-          const sm = entry.hpSprite.material as THREE.SpriteMaterial;
-          sm.map?.dispose();
-          sm.map = texture;
-          sm.needsUpdate = true;
+          if (res.replaced) {
+            sm.map = res.texture;
+            sm.needsUpdate = true;
+          }
           const hScale = statusText ? 0.85 : 0.62;
-          entry.hpSprite.scale.set(hScale * aspect, hScale, 1);
+          entry.hpSprite.scale.set(hScale * res.aspect, hScale, 1);
         }
       }
     }
@@ -5174,17 +6379,18 @@ export class ThreePixelWorldRenderer {
       if (!activeIds.has(id)) {
         this.scene.remove(entry.rig.root);
         disposeGroupMaterials(entry.rig.root);
-        this.scene.remove(entry.worldSigil);
-        disposeVfxGroup(entry.worldSigil);
-        (entry.hpSprite.material as THREE.SpriteMaterial).map?.dispose();
-        entry.hpSprite.material.dispose();
+        if (entry.worldSigil) {
+          this.vfxPools.releaseCastSigil(entry.worldSigil);
+        }
+        this.safeDisposeSpriteMap(entry.hpSprite);
         this.playerEntries.delete(id);
       }
     }
   }
 
   private syncDeathBags(snapshot: GameSnapshot, localPlayerIds: string[]) {
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     for (const bag of snapshot.deathBags) {
       if ((bag.dungeonId ?? null) !== this.activeDungeonId) continue;
       const bx = bag.x * SIM_TO_3D;
@@ -5203,8 +6409,9 @@ export class ThreePixelWorldRenderer {
         this.deathBagEntries.set(bag.id, entry);
       }
 
-      const dist = Math.hypot(bx - this.camFocusX, bz - this.camFocusZ);
-      entry.group.visible = dist < 110;
+      const bdx = bx - this.camFocusX;
+      const bdz = bz - this.camFocusZ;
+      entry.group.visible = bdx * bdx + bdz * bdz < 12100;
       if (entry.group.visible) {
         entry.group.position.set(bx, this.getActiveGroundY(bx, bz), bz);
         for (const c of entry.group.children) {
@@ -5230,8 +6437,7 @@ export class ThreePixelWorldRenderer {
             c.geometry.dispose();
             (c.material as THREE.Material).dispose();
           } else if (c instanceof THREE.Sprite) {
-            c.material.map?.dispose();
-            c.material.dispose();
+            this.safeDisposeSpriteMap(c);
           }
         });
         this.deathBagEntries.delete(id);
@@ -5240,26 +6446,58 @@ export class ThreePixelWorldRenderer {
   }
 
   private syncEnemies(snapshot: GameSnapshot, dt: number) {
-    const activeIds = new Set<string>();
-    const maxDistUnits = 64;
+    const activeOrHibernatedIds = this.scratchIds;
+    activeOrHibernatedIds.clear();
+    const HIBERNATE_DIST_SQ = 10000;
+    const nearbyEnemies = this.scratchNearbyEnemies;
+    nearbyEnemies.length = 0;
 
     for (const e of snapshot.enemies) {
-      if ((e.dungeonId ?? null) !== this.activeDungeonId) continue;
+      const isProtected = Boolean(
+        e.isBoss || e.type === 'demon_king' || e.type === 'warden' || e.dungeonId
+      );
+      const sameWorld = (e.dungeonId ?? null) === this.activeDungeonId;
       const ex = e.x * SIM_TO_3D;
       const ez = e.y * SIM_TO_3D;
-      if (Math.hypot(ex - this.camFocusX, ez - this.camFocusZ) > maxDistUnits) {
+      const dx = ex - this.camFocusX;
+      const dz = ez - this.camFocusZ;
+      const distSq = dx * dx + dz * dz;
+
+      if (!sameWorld || distSq > HIBERNATE_DIST_SQ) {
+        if (isProtected) {
+          const existing = this.enemyEntries.get(e.id);
+          if (existing) {
+            // Visually hibernate bosses & dungeon/quest targets (>100 units) without destroying rigs/state
+            existing.rig.root.visible = false;
+            activeOrHibernatedIds.add(e.id);
+          }
+        }
         continue;
       }
-      activeIds.add(e.id);
+
+      activeOrHibernatedIds.add(e.id);
+      nearbyEnemies.push({ e, ex, ez, distSq });
+    }
+    nearbyEnemies.sort((a, b) => a.distSq - b.distSq);
+
+    let enemyBuildsThisFrame = 0;
+    const spawnDeadline = performance.now() + 2.8;
+
+    for (let i = 0; i < nearbyEnemies.length; i++) {
+      const { e, ex, ez } = nearbyEnemies[i];
       const enemyTag = `${e.type}:${e.spellElement ?? 'none'}:${e.isNamedElite ? 1 : 0}`;
       let entry = this.enemyEntries.get(e.id);
       if (!entry || entry.slotTag !== enemyTag) {
+        if (!entry && enemyBuildsThisFrame >= 3 && performance.now() >= spawnDeadline) {
+          // Defer distant enemy rig creation to next frame to eliminate zone-transition spikes
+          continue;
+        }
         if (entry) {
           this.scene.remove(entry.rig.root);
           disposeGroupMaterials(entry.rig.root);
-          (entry.hpSprite.material as THREE.SpriteMaterial).map?.dispose();
-          entry.hpSprite.material.dispose();
+          this.safeDisposeSpriteMap(entry.hpSprite);
         }
+        enemyBuildsThisFrame++;
         const rig = buildEnemyRig(e.type, e.spellElement, e.isNamedElite);
         if (e.isNamedElite && !e.isBoss) {
           rig.root.scale.setScalar(1.25);
@@ -5295,7 +6533,13 @@ export class ThreePixelWorldRenderer {
             : e.isNamedElite
             ? eliteTextColor
             : '#ef4444';
-        const { texture, aspect } = createNameHpBarTexture(label, color, e.hp / e.maxHp, barCol);
+        const hpQ = Math.round((e.hp / Math.max(1, e.maxHp)) * 50);
+        const { texture, aspect } = createNameHpBarTexture(
+          label,
+          color,
+          e.hp / Math.max(1, e.maxHp),
+          barCol
+        );
         const hpSprite = new THREE.Sprite(
           new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })
         );
@@ -5328,10 +6572,11 @@ export class ThreePixelWorldRenderer {
         hpSprite.position.set(0, yHeight, 0);
         rig.root.add(hpSprite);
         this.scene.add(rig.root);
+        const initEgY = this.getActiveGroundY(ex, ez) + (e.z ?? 0) * SIM_TO_3D;
         entry = {
           rig,
           hpSprite,
-          lastHpKey: `${Math.round(e.hp)}`,
+          lastHpKey: `${hpQ}:`,
           slotTag: enemyTag,
           prevAiState: e.aiState,
           prevHp: e.hp,
@@ -5344,13 +6589,31 @@ export class ThreePixelWorldRenderer {
           walkBlend: 0,
           lastSimX: e.x,
           lastSimY: e.y,
+          renderX: ex,
+          renderY: initEgY,
+          renderZ: ez,
           particleAcc: Math.random() * 0.08,
         };
         this.enemyEntries.set(e.id, entry);
       }
 
-      const egY = this.getActiveGroundY(ex, ez) + (e.z ?? 0) * SIM_TO_3D;
-      entry.rig.root.position.set(ex, egY, ez);
+      const targetEgY = this.getActiveGroundY(ex, ez) + (e.z ?? 0) * SIM_TO_3D;
+      const rdx = ex - entry.renderX;
+      const rdz = ez - entry.renderZ;
+      if (rdx * rdx + rdz * rdz > 100) {
+        entry.renderX = ex;
+        entry.renderY = targetEgY;
+        entry.renderZ = ez;
+      } else {
+        entry.renderX = THREE.MathUtils.damp(entry.renderX, ex, 20, dt);
+        entry.renderY = THREE.MathUtils.damp(entry.renderY, targetEgY, 22, dt);
+        entry.renderZ = THREE.MathUtils.damp(entry.renderZ, ez, 20, dt);
+      }
+      const rx = entry.renderX;
+      const ry = entry.renderY;
+      const rz = entry.renderZ;
+      entry.rig.root.visible = true;
+      entry.rig.root.position.set(rx, ry, rz);
       this.animateEnemyRig(e, entry, dt, snapshot.time);
 
       // Continuous Elemental Monster Particle Emitters (Fire embers / Ice frost crystals / Arcane sparks)
@@ -5360,15 +6623,18 @@ export class ThreePixelWorldRenderer {
       const isIceMob = e.spellElement === 'ice';
       const hasAmbientEl =
         isFireMob || isIceMob || Boolean(e.spellElement) || e.type === 'elemental' || e.type === 'lich' || e.type === 'wraith' || e.isNamedElite || e.isBoss;
-      if (hasAmbientEl && Math.hypot(ex - this.camFocusX, ez - this.camFocusZ) < 38) {
-        entry.particleAcc += dt;
+      if (hasAmbientEl) {
+        const cdx = rx - this.camFocusX;
+        const cdz = rz - this.camFocusZ;
+        if (cdx * cdx + cdz * cdz < 1444) {
+          entry.particleAcc += dt;
         const emitInterval = e.isBoss ? 0.032 : 0.055;
         if (entry.particleAcc >= emitInterval) {
           entry.particleAcc = 0;
           const spread = e.isBoss ? 0.9 : 0.52;
-          const ox = ex + (Math.random() - 0.5) * spread * 2;
-          const oz = ez + (Math.random() - 0.5) * spread * 2;
-          const oy = egY + 0.3 + Math.random() * (e.isBoss ? 2.0 : 1.0);
+          const ox = rx + (Math.random() - 0.5) * spread * 2;
+          const oz = rz + (Math.random() - 0.5) * spread * 2;
+          const oy = ry + 0.3 + Math.random() * (e.isBoss ? 2.0 : 1.0);
           if (isFireMob) {
             this.emitSpark(
               ox,
@@ -5413,25 +6679,30 @@ export class ThreePixelWorldRenderer {
             );
           }
         }
+        }
       }
 
-      const statusTag = e.statuses
-        .map((s) =>
-          s.id === 'taunt'
-            ? 'AGRO'
-            : s.id === 'burn'
-            ? 'ARD'
-            : s.id === 'poison'
-            ? 'VEN'
-            : s.id === 'stun'
-            ? 'ATUR'
-            : s.id === 'chill'
-            ? 'HIELO'
-            : ''
-        )
-        .filter(Boolean)
-        .join(' ');
-      const hpKey = `${Math.round(e.hp)}:${statusTag}`;
+      let statusTag = '';
+      if (e.statuses.length > 0) {
+        for (let si = 0; si < e.statuses.length; si++) {
+          const sid = e.statuses[si].id;
+          const tag =
+            sid === 'taunt'
+              ? 'AGRO'
+              : sid === 'burn'
+              ? 'ARD'
+              : sid === 'poison'
+              ? 'VEN'
+              : sid === 'stun'
+              ? 'ATUR'
+              : sid === 'chill'
+              ? 'HIELO'
+              : '';
+          if (tag) statusTag = statusTag ? `${statusTag} ${tag}` : tag;
+        }
+      }
+      const hpQ = Math.round((e.hp / Math.max(1, e.maxHp)) * 50);
+      const hpKey = `${hpQ}:${statusTag}`;
       if (hpKey !== entry.lastHpKey) {
         entry.lastHpKey = hpKey;
         const eliteTextColor =
@@ -5465,40 +6736,44 @@ export class ThreePixelWorldRenderer {
             : e.isNamedElite
             ? eliteTextColor
             : '#ef4444';
-        const { texture, aspect } = createNameHpBarTexture(
+        const sm = entry.hpSprite.material as THREE.SpriteMaterial;
+        const res = updateOrCreateNameHpBarTexture(
+          sm.map,
           label,
           color,
-          e.hp / e.maxHp,
+          e.hp / Math.max(1, e.maxHp),
           barCol,
           statusTag || undefined
         );
-        const sm = entry.hpSprite.material as THREE.SpriteMaterial;
-        sm.map?.dispose();
-        sm.map = texture;
-        sm.needsUpdate = true;
+        if (res.replaced) {
+          sm.map = res.texture;
+          sm.needsUpdate = true;
+        }
         const hScale = (e.isBoss ? 0.78 : e.isNamedElite ? 0.68 : 0.56) * (statusTag ? 1.32 : 1);
-        entry.hpSprite.scale.set(hScale * aspect, hScale, 1);
+        entry.hpSprite.scale.set(hScale * res.aspect, hScale, 1);
       }
     }
 
     for (const [id, entry] of this.enemyEntries) {
-      if (!activeIds.has(id)) {
+      if (!activeOrHibernatedIds.has(id)) {
         this.scene.remove(entry.rig.root);
         disposeGroupMaterials(entry.rig.root);
-        (entry.hpSprite.material as THREE.SpriteMaterial).map?.dispose();
-        entry.hpSprite.material.dispose();
+        this.safeDisposeSpriteMap(entry.hpSprite);
         this.enemyEntries.delete(id);
       }
     }
   }
 
-  private syncLoot(snapshot: GameSnapshot) {
-    const activeIds = new Set<string>();
+  private syncLoot(snapshot: GameSnapshot, dt: number) {
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     for (const loot of snapshot.groundLoot) {
       if ((loot.dungeonId ?? null) !== this.activeDungeonId) continue;
       const lx = loot.x * SIM_TO_3D;
       const lz = loot.y * SIM_TO_3D;
-      if (Math.hypot(lx - this.camFocusX, lz - this.camFocusZ) > 58) continue;
+      const ldx = lx - this.camFocusX;
+      const ldz = lz - this.camFocusZ;
+      if (ldx * ldx + ldz * ldz > 3364) continue;
       activeIds.add(loot.id);
 
       let entry = this.lootEntries.get(loot.id);
@@ -5609,11 +6884,36 @@ export class ThreePixelWorldRenderer {
         }
 
         this.scene.add(group);
-        entry = { group, sprite, ring, label };
+        const initGroundY = this.getActiveGroundY(lx, lz);
+        group.position.set(lx, initGroundY, lz);
+        entry = {
+          group,
+          sprite,
+          ring,
+          label,
+          renderX: lx,
+          renderY: initGroundY,
+          renderZ: lz,
+          lastSimX: loot.x,
+          lastSimY: loot.y,
+        };
         this.lootEntries.set(loot.id, entry);
       }
 
-      entry.group.position.set(lx, this.getActiveGroundY(lx, lz), lz);
+      const simMoved = Math.hypot(loot.x - entry.lastSimX, loot.y - entry.lastSimY) > 0.25;
+      entry.lastSimX = loot.x;
+      entry.lastSimY = loot.y;
+      const targetGroundY = this.getActiveGroundY(lx, lz) + (simMoved ? 0.52 : 0);
+      if (Math.hypot(lx - entry.renderX, lz - entry.renderZ) > 8) {
+        entry.renderX = lx;
+        entry.renderY = targetGroundY;
+        entry.renderZ = lz;
+      } else {
+        entry.renderX = THREE.MathUtils.damp(entry.renderX, lx, 24, dt);
+        entry.renderY = THREE.MathUtils.damp(entry.renderY, targetGroundY, 20, dt);
+        entry.renderZ = THREE.MathUtils.damp(entry.renderZ, lz, 24, dt);
+      }
+      entry.group.position.set(entry.renderX, entry.renderY, entry.renderZ);
       entry.sprite.position.y = 0.56 + Math.sin(snapshot.time * 5 + loot.x) * 0.1;
     }
 
@@ -5622,22 +6922,22 @@ export class ThreePixelWorldRenderer {
         this.scene.remove(entry.group);
         entry.sprite.material.dispose();
         if (entry.ring) (entry.ring.material as THREE.Material).dispose();
-        if (entry.label) {
-          (entry.label.material as THREE.SpriteMaterial).map?.dispose();
-          entry.label.material.dispose();
-        }
+        this.safeDisposeSpriteMap(entry.label);
         this.lootEntries.delete(id);
       }
     }
   }
 
   private syncHerbs(snapshot: GameSnapshot) {
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     if (this.activeDungeonId === null) {
       for (const h of snapshot.herbs) {
         const hx = h.x * SIM_TO_3D;
         const hz = h.y * SIM_TO_3D;
-        if (Math.hypot(hx - this.camFocusX, hz - this.camFocusZ) > 54) continue;
+        const hdx = hx - this.camFocusX;
+        const hdz = hz - this.camFocusZ;
+        if (hdx * hdx + hdz * hdz > 2916) continue;
         activeIds.add(h.id);
 
         let entry = this.herbEntries.get(h.id);
@@ -5688,7 +6988,8 @@ export class ThreePixelWorldRenderer {
       }
     }
 
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     for (const d of snapshot.dungeons) {
       activeIds.add(d.id);
       let entry = this.dungeonEntries.get(d.id);
@@ -5722,7 +7023,9 @@ export class ThreePixelWorldRenderer {
           15
         );
         const sm = entry.labelSprite.material as THREE.SpriteMaterial;
-        sm.map?.dispose();
+        if (sm.map && !sm.map.userData?.isCachedBadge) {
+          sm.map.dispose();
+        }
         sm.map = texture;
         sm.needsUpdate = true;
         entry.labelSprite.scale.set(0.66 * aspect, 0.66, 1);
@@ -5755,22 +7058,21 @@ export class ThreePixelWorldRenderer {
             (c.material as THREE.Material).dispose();
           }
         });
-        (entry.labelSprite.material as THREE.SpriteMaterial).map?.dispose();
-        entry.labelSprite.material.dispose();
+        this.safeDisposeSpriteMap(entry.labelSprite);
         this.dungeonEntries.delete(id);
       }
     }
   }
 
   private syncProjectiles(projectiles: Projectile[], worldTime: number, dt: number) {
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     for (const prj of projectiles) {
       if ((prj.dungeonId ?? null) !== this.activeDungeonId) continue;
       activeIds.add(prj.id);
       let group = this.projectileMeshes.get(prj.id);
       if (!group) {
-        group = buildProjectileVfx(prj);
-        this.scene.add(group);
+        group = this.vfxPools.acquireProjectile(prj);
         this.projectileMeshes.set(prj.id, group);
       }
 
@@ -5782,12 +7084,6 @@ export class ThreePixelWorldRenderer {
           : this.getActiveGroundY(px, pz) + (prj.z !== undefined ? prj.z * SIM_TO_3D : 1.05);
       group.position.set(px, py, pz);
       updateProjectileVfx(group, prj, worldTime);
-      if (prj.vz !== undefined && Math.abs(prj.vz) > 0.5) {
-        const horiz = Math.max(1, Math.hypot(prj.vx, prj.vy));
-        group.rotation.x = -Math.atan2(prj.vz, horiz);
-      } else {
-        group.rotation.x = 0;
-      }
 
       _color.set(prj.color || '#38bdf8');
       const colorHex = _color.getHex();
@@ -5802,7 +7098,7 @@ export class ThreePixelWorldRenderer {
         meta.colorHex = colorHex;
       }
 
-      // Emit crisp particle trail behind flying spell projectiles
+      // Emit crisp elemental particle trail & wisps behind flying spell projectiles
       if (Math.hypot(px - this.camFocusX, pz - this.camFocusZ) < 55) {
         meta.trailAcc += dt;
         if (meta.trailAcc >= 0.022) {
@@ -5822,6 +7118,19 @@ export class ThreePixelWorldRenderer {
             } else {
               this.emitSpark(px, py, pz, vx3, vy3, vz3, colorHex, 0.32, 0.38);
             }
+          }
+          if (prj.kind === 'arrow' || prj.kind === 'fireball' || prj.element === 'poison') {
+            this.emitFrost(
+              px,
+              py,
+              pz,
+              -(prj.vx * SIM_TO_3D) * 0.08 + (Math.random() - 0.5) * 0.3,
+              0.25 + Math.random() * 0.35,
+              -(prj.vy * SIM_TO_3D) * 0.08 + (Math.random() - 0.5) * 0.3,
+              colorHex,
+              0.24,
+              0.38
+            );
           }
         }
       }
@@ -5852,22 +7161,21 @@ export class ThreePixelWorldRenderer {
           this.spawnShockwave(meta.x, Math.max(groundY, meta.y - 0.4), meta.z, meta.colorHex, isFire ? 3.2 : 2.1);
         }
         this.activeProjectileMeta.delete(id);
-        this.scene.remove(group);
-        disposeVfxGroup(group);
+        this.vfxPools.releaseProjectile(group);
         this.projectileMeshes.delete(id);
       }
     }
   }
 
   private syncZones(zones: GroundZone[], worldTime: number) {
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     for (const z of zones) {
       if ((z.dungeonId ?? null) !== this.activeDungeonId) continue;
       activeIds.add(z.id);
       let g = this.zoneMeshes.get(z.id);
       if (!g) {
-        g = buildGroundZoneVfx(z);
-        this.scene.add(g);
+        g = this.vfxPools.acquireGroundZone(z);
         this.zoneMeshes.set(z.id, g);
       }
       const zx = z.x * SIM_TO_3D;
@@ -5878,8 +7186,7 @@ export class ThreePixelWorldRenderer {
 
     for (const [id, g] of this.zoneMeshes) {
       if (!activeIds.has(id)) {
-        this.scene.remove(g);
-        disposeVfxGroup(g);
+        this.vfxPools.releaseGroundZone(g);
         this.zoneMeshes.delete(id);
       }
     }
@@ -5890,7 +7197,8 @@ export class ThreePixelWorldRenderer {
     localPlayerIds: string[],
     dt: number
   ) {
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     const primaryId = localPlayerIds[0];
 
     for (const p of snapshot.players) {
@@ -5914,8 +7222,7 @@ export class ThreePixelWorldRenderer {
 
       let beamRig = this.continuousBeams.get(p.id);
       if (!beamRig) {
-        beamRig = buildContinuousBeamRig(colorHex, radius3d);
-        this.scene.add(beamRig);
+        beamRig = this.vfxPools.acquireBeam(colorHex, radius3d);
         this.continuousBeams.set(p.id, beamRig);
       }
 
@@ -5998,20 +7305,22 @@ export class ThreePixelWorldRenderer {
 
     for (const [id, beamRig] of this.continuousBeams) {
       if (!activeIds.has(id)) {
-        this.scene.remove(beamRig);
-        disposeVfxGroup(beamRig);
+        this.vfxPools.releaseBeam(beamRig);
         this.continuousBeams.delete(id);
       }
     }
   }
 
   private syncEffects(effects: VisualEffect[], worldTime: number) {
-    const activeIds = new Set<string>();
+    const activeIds = this.scratchIds;
+    activeIds.clear();
     for (const fx of effects) {
       if ((fx.dungeonId ?? null) !== this.activeDungeonId) continue;
       const fxX = fx.x * SIM_TO_3D;
       const fxZ = fx.y * SIM_TO_3D;
-      if (Math.hypot(fxX - this.camFocusX, fxZ - this.camFocusZ) > 64) continue;
+      const fdx = fxX - this.camFocusX;
+      const fdz = fxZ - this.camFocusZ;
+      if (fdx * fdx + fdz * fdz > 4096) continue;
 
       activeIds.add(fx.id);
       const progress = Math.max(0, Math.min(1, 1 - fx.life / fx.maxLife));
@@ -6030,7 +7339,9 @@ export class ThreePixelWorldRenderer {
           fx.kind === 'weapon_break' ||
           fx.kind === 'resist' ||
           fx.kind === 'absorb' ||
-          fx.kind === 'weak_crit';
+          fx.kind === 'weak_crit' ||
+          fx.kind === 'border_warning' ||
+          fx.kind === 'region_unlock';
         if (isBadgeFx) {
           const defaultTxt =
             fx.kind === 'block'
@@ -6045,6 +7356,10 @@ export class ThreePixelWorldRenderer {
               ? 'ABSORBIDO'
               : fx.kind === 'weak_crit'
               ? '¡VULNERABLE!'
+              : fx.kind === 'border_warning'
+              ? '⚠️ ZONA BLOQUEADA'
+              : fx.kind === 'region_unlock'
+              ? '¡REGIÓN DESBLOQUEADA!'
               : '';
           const txt = fx.text || defaultTxt;
           const shortTxt =
@@ -6053,18 +7368,28 @@ export class ThreePixelWorldRenderer {
             fx.kind === 'shield_break' ||
             fx.kind === 'weapon_break' ||
             fx.kind === 'level_up' ||
-            fx.kind === 'weak_crit';
+            fx.kind === 'weak_crit' ||
+            fx.kind === 'border_warning' ||
+            fx.kind === 'region_unlock';
           const { texture, aspect } = createTextBadgeTexture(
             shortTxt,
-            fx.color || '#ffffff',
-            fx.kind === 'level_up'
+            fx.color || (fx.kind === 'region_unlock' ? '#a7f3d0' : fx.kind === 'border_warning' ? '#fca5a5' : '#ffffff'),
+            fx.kind === 'region_unlock'
+              ? 'rgba(6,36,22,0.92)'
+              : fx.kind === 'border_warning'
+              ? 'rgba(48,10,12,0.92)'
+              : fx.kind === 'level_up'
               ? 'rgba(10,14,20,0.88)'
               : isAlert
               ? 'rgba(30,10,14,0.88)'
               : fx.kind === 'absorb'
               ? 'rgba(8,28,42,0.86)'
               : 'rgba(10,14,20,0.58)',
-            fx.kind === 'level_up'
+            fx.kind === 'region_unlock'
+              ? '#34d399'
+              : fx.kind === 'border_warning'
+              ? '#ef4444'
+              : fx.kind === 'level_up'
               ? '#fbbf24'
               : fx.kind === 'block'
               ? '#60a5fa'
@@ -6075,19 +7400,44 @@ export class ThreePixelWorldRenderer {
               : isAlert
               ? '#f87171'
               : undefined,
-            fx.crit ? 20 : isAlert ? 18 : 15
+            fx.kind === 'region_unlock' || fx.kind === 'border_warning'
+              ? 17
+              : fx.crit ? 20 : isAlert ? 18 : 15
           );
-          const sp = new THREE.Sprite(
-            new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })
-          );
-          const hScale = fx.crit || fx.kind === 'weak_crit' ? 0.56 : isAlert ? 0.58 : 0.44;
-          sp.scale.set(hScale * aspect, hScale, 1);
-          obj = sp;
+          const hScale =
+            fx.kind === 'region_unlock' || fx.kind === 'border_warning'
+              ? 0.62
+              : fx.crit || fx.kind === 'weak_crit'
+              ? 0.56
+              : isAlert
+              ? 0.58
+              : 0.44;
+          obj = this.vfxPools.acquireBadgeSprite(texture, hScale * aspect, hScale);
 
-          if ((fx.kind === 'block' || fx.kind === 'shield_break') && !this.seenLightFxIds.has(fx.id)) {
+          if (
+            (fx.kind === 'block' ||
+              fx.kind === 'shield_break' ||
+              fx.kind === 'border_warning' ||
+              fx.kind === 'region_unlock') &&
+            !this.seenLightFxIds.has(fx.id)
+          ) {
             this.seenLightFxIds.add(fx.id);
-            const sparkHex = fx.kind === 'shield_break' ? 0xf87171 : 0xfbbf24;
-            const sparkCount = fx.kind === 'shield_break' ? 14 : 8;
+            const sparkHex =
+              fx.kind === 'region_unlock'
+                ? 0x34d399
+                : fx.kind === 'border_warning'
+                ? 0xef4444
+                : fx.kind === 'shield_break'
+                ? 0xf87171
+                : 0xfbbf24;
+            const sparkCount =
+              fx.kind === 'region_unlock'
+                ? 18
+                : fx.kind === 'border_warning'
+                ? 12
+                : fx.kind === 'shield_break'
+                ? 14
+                : 8;
             for (let s = 0; s < sparkCount; s++) {
               const ang = (s / sparkCount) * Math.PI * 2 + Math.random() * 0.4;
               this.emitSpark(
@@ -6107,6 +7457,7 @@ export class ThreePixelWorldRenderer {
           const vfxGroup = buildSkillEffectVfx(fx, (wx, wz) => this.getActiveGroundY(wx, wz));
           obj = vfxGroup ?? new THREE.Group();
           worldAnchored = Boolean(obj.userData.worldAnchored);
+          this.scene.add(obj);
 
           if (!this.seenLightFxIds.has(fx.id)) {
             this.seenLightFxIds.add(fx.id);
@@ -6134,7 +7485,6 @@ export class ThreePixelWorldRenderer {
           }
         }
 
-        this.scene.add(obj);
         entry = { obj, kind: fx.kind, worldAnchored };
         this.effectEntries.set(fx.id, entry);
       }
@@ -6148,7 +7498,9 @@ export class ThreePixelWorldRenderer {
         fx.kind === 'weapon_break' ||
         fx.kind === 'resist' ||
         fx.kind === 'absorb' ||
-        fx.kind === 'weak_crit'
+        fx.kind === 'weak_crit' ||
+        fx.kind === 'border_warning' ||
+        fx.kind === 'region_unlock'
       ) {
         const baseY =
           fx.absZ && fx.z !== undefined
@@ -6171,11 +7523,10 @@ export class ThreePixelWorldRenderer {
 
     for (const [id, entry] of this.effectEntries) {
       if (!activeIds.has(id)) {
-        this.scene.remove(entry.obj);
         if (entry.obj instanceof THREE.Sprite) {
-          entry.obj.material.map?.dispose();
-          entry.obj.material.dispose();
+          this.vfxPools.releaseBadgeSprite(entry.obj);
         } else {
+          this.scene.remove(entry.obj);
           disposeVfxGroup(entry.obj);
         }
         this.effectEntries.delete(id);
@@ -6277,8 +7628,19 @@ export class ThreePixelWorldRenderer {
   }
 
   public dispose() {
+    this.disposed = true;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = undefined;
+    this.starterChunkCancel?.();
+    this.starterChunkCancel = null;
     this.combatVfx.dispose();
+    this.vfxPools.dispose();
     this.clearDungeonProps();
+    this.worldChunks.clear();
+    this.visibleChunks = [];
+    this.chunkBuildQueue = [];
+    this.chunkQueuedSet.clear();
+    this.chunkStaticIndex.clear();
     if (this.fpRig) {
       this.camera.remove(this.fpRig.root);
       disposeGroupMaterials(this.fpRig.root);
@@ -6286,18 +7648,22 @@ export class ThreePixelWorldRenderer {
     }
 
     for (const entry of this.playerEntries.values()) {
-      this.scene.remove(entry.worldSigil);
-      disposeVfxGroup(entry.worldSigil);
-      (entry.hpSprite.material as THREE.SpriteMaterial).map?.dispose();
-      entry.hpSprite.material.dispose();
+      this.safeDisposeSpriteMap(entry.hpSprite);
     }
     this.playerEntries.clear();
 
     for (const entry of this.enemyEntries.values()) {
-      (entry.hpSprite.material as THREE.SpriteMaterial).map?.dispose();
-      entry.hpSprite.material.dispose();
+      this.safeDisposeSpriteMap(entry.hpSprite);
     }
     this.enemyEntries.clear();
+
+    for (const entry of this.npcEntries) {
+      if (entry) {
+        this.safeDisposeSpriteMap(entry.nameSprite);
+      }
+    }
+    this.npcEntries = [];
+    this.pendingNpcs = [];
 
     for (const entry of this.deathBagEntries.values()) {
       entry.group.traverse((c) => {
@@ -6305,8 +7671,7 @@ export class ThreePixelWorldRenderer {
           c.geometry.dispose();
           (c.material as THREE.Material).dispose();
         } else if (c instanceof THREE.Sprite) {
-          c.material.map?.dispose();
-          c.material.dispose();
+          this.safeDisposeSpriteMap(c);
         }
       });
     }
@@ -6314,6 +7679,7 @@ export class ThreePixelWorldRenderer {
 
     for (const entry of this.lootEntries.values()) {
       entry.sprite.material.dispose();
+      this.safeDisposeSpriteMap(entry.label);
     }
     this.lootEntries.clear();
 
@@ -6324,8 +7690,7 @@ export class ThreePixelWorldRenderer {
           (c.material as THREE.Material).dispose();
         }
       });
-      (entry.labelSprite.material as THREE.SpriteMaterial).map?.dispose();
-      entry.labelSprite.material.dispose();
+      this.safeDisposeSpriteMap(entry.labelSprite);
     }
     this.dungeonEntries.clear();
 
@@ -6335,30 +7700,13 @@ export class ThreePixelWorldRenderer {
     }
     this.herbEntries.clear();
 
-    for (const group of this.projectileMeshes.values()) {
-      this.scene.remove(group);
-      disposeVfxGroup(group);
-    }
     this.projectileMeshes.clear();
-
-    for (const g of this.zoneMeshes.values()) {
-      this.scene.remove(g);
-      disposeVfxGroup(g);
-    }
     this.zoneMeshes.clear();
-
-    for (const beamRig of this.continuousBeams.values()) {
-      this.scene.remove(beamRig);
-      disposeVfxGroup(beamRig);
-    }
     this.continuousBeams.clear();
 
     for (const entry of this.effectEntries.values()) {
-      this.scene.remove(entry.obj);
-      if (entry.obj instanceof THREE.Sprite) {
-        entry.obj.material.map?.dispose();
-        entry.obj.material.dispose();
-      } else {
+      if (!(entry.obj instanceof THREE.Sprite)) {
+        this.scene.remove(entry.obj);
         disposeVfxGroup(entry.obj);
       }
     }
@@ -6369,21 +7717,27 @@ export class ThreePixelWorldRenderer {
 
     this.scene.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Points) {
-        obj.geometry?.dispose();
+        if (obj.geometry && !obj.geometry.userData?.isCachedGeometry) {
+          obj.geometry.dispose();
+        }
         if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => m.dispose());
-        } else {
-          obj.material?.dispose();
+          obj.material.forEach((m) => {
+            if (m && !m.userData?.isCachedMaterial) m.dispose();
+          });
+        } else if (obj.material && !obj.material.userData?.isCachedMaterial) {
+          obj.material.dispose();
         }
       }
     });
 
+    disposeWorldCaches();
     this.bloomPass?.dispose();
     this.bokehPass?.dispose();
     this.outputPass?.dispose();
     this.composer?.dispose();
     this.pmremEnv.dispose();
     disposeAllCachedTextures();
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleWebglContextLost);
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
@@ -6408,7 +7762,6 @@ const TILE_RGB: Record<number, [number, number, number]> = {
   [TILE_WAYSTONE]: [192, 132, 252],
   [TILE_SHOP]: [251, 191, 36],
   [TILE_CHEST]: [245, 158, 11],
-  [TILE_CRATE]: [166, 98, 42],
   [TILE_MOUNTAIN]: [124, 118, 108],
 };
 
@@ -6544,7 +7897,9 @@ export function drawMinimapOverlay(
   map: WorldMapData,
   snapshot: GameSnapshot,
   localPlayerIds: string[],
-  cameraYaw: number
+  cameraYaw: number,
+  fog?: FogOfWarManager | null,
+  recommendedDest?: RecommendedDestination | null
 ) {
   ctx.clearRect(0, 0, w, h);
 
@@ -6601,6 +7956,9 @@ export function drawMinimapOverlay(
       ) {
         continue;
       }
+      if (fog && city.id !== 'city_alba' && !fog.isTileExplored((city.x0 + city.x1) / 2, (city.y0 + city.y1) / 2)) {
+        continue;
+      }
       ctx.strokeStyle = 'rgba(52, 211, 153, 0.78)';
       ctx.lineWidth = 1;
       ctx.strokeRect(
@@ -6611,7 +7969,36 @@ export function drawMinimapOverlay(
       );
     }
 
+    // Separate high-contrast icons for Blacksmith (Herrería) & Adventurers Guild (Gremio)
+    for (const b of WORLD_BUILDINGS) {
+      if (b.kind !== 'guild' && b.kind !== 'guild_hall') continue;
+      if (fog && !fog.isTileExplored(b.tx, b.ty)) continue;
+      const bx = (b.tx + b.w * 0.5 - srcX) * sx;
+      const by = (b.ty + b.h * 0.5 - srcY) * sy;
+      if (bx < -8 || bx > w + 8 || by < -8 || by > h + 8) continue;
+      if (b.kind === 'guild') {
+        ctx.fillStyle = '#f97316';
+        ctx.fillRect(bx - 2.5, by - 2.5, 5, 5);
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx - 2.5, by - 2.5, 5, 5);
+      } else {
+        ctx.save();
+        ctx.translate(bx, by);
+        ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = '#10b981';
+        ctx.fillRect(-3, -3, 6, 6);
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = 1.1;
+        ctx.strokeRect(-3, -3, 6, 6);
+        ctx.restore();
+        ctx.fillStyle = '#fde047';
+        ctx.fillRect(bx - 1, by - 1, 2, 2);
+      }
+    }
+
     for (const ws of WORLD_WAYSTONES) {
+      if (fog && !fog.isTileExplored(ws.tx, ws.ty)) continue;
       const wx = (ws.tx - srcX) * sx;
       const wy = (ws.ty - srcY) * sy;
       if (wx < -4 || wx > w + 4 || wy < -4 || wy > h + 4) continue;
@@ -6620,6 +8007,7 @@ export function drawMinimapOverlay(
     }
 
     for (const d of snapshot.dungeons) {
+      if (fog && !fog.isTileExplored(d.tx, d.ty)) continue;
       const dx = (d.tx - srcX) * sx;
       const dy = (d.ty - srcY) * sy;
       if (dx < -6 || dx > w + 6 || dy < -6 || dy > h + 6) continue;
@@ -6632,6 +8020,109 @@ export function drawMinimapOverlay(
       ctx.lineWidth = 1;
       ctx.strokeRect(-3.5, -3.5, 7, 7);
       ctx.restore();
+    }
+
+    for (const gate of WORLD_BORDER_GATES) {
+      if (fog && !fog.isTileExplored(gate.tx, gate.ty)) continue;
+      const gx = (gate.tx - srcX) * sx;
+      const gy = (gate.ty - srcY) * sy;
+      if (gx < -6 || gx > w + 6 || gy < -6 || gy > h + 6) continue;
+      const unlocked = leadHero ? isRegionUnlockedForPlayer(leadHero, gate.toBiome) : false;
+      ctx.fillStyle = unlocked ? '#10b981' : '#ef4444';
+      ctx.fillRect(gx - 2.5, gy - 2.5, 5, 5);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(gx - 2.5, gy - 2.5, 5, 5);
+    }
+
+    // Fog of War overlay (Overworld only)
+    if (fog) {
+      const fScaleX = fog.canvas.width / activeMap.width;
+      const fScaleY = fog.canvas.height / activeMap.height;
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(
+        fog.canvas,
+        srcX * fScaleX,
+        srcY * fScaleY,
+        viewW * fScaleX,
+        viewH * fScaleY,
+        0,
+        0,
+        w,
+        h
+      );
+      ctx.imageSmoothingEnabled = false;
+    }
+
+    // Recommended destination beacon / edge indicator (Overworld only)
+    if (recommendedDest) {
+      const rx = (recommendedDest.tx - srcX) * sx;
+      const ry = (recommendedDest.ty - srcY) * sy;
+      const margin = 10;
+      const isInside = rx >= margin && rx <= w - margin && ry >= margin && ry <= h - margin;
+      const now = performance.now() * 0.003;
+      const pulse = 0.5 + 0.5 * Math.sin(now * 4);
+
+      if (isInside) {
+        ctx.save();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 6 + pulse * 5, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 3 + pulse * 2, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(rx, ry, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else {
+        const cx = w * 0.5;
+        const cy = h * 0.5;
+        const dirX = rx - cx;
+        const dirY = ry - cy;
+        const angle = Math.atan2(dirY, dirX);
+
+        const halfW = w * 0.5 - margin;
+        const halfH = h * 0.5 - margin;
+        let edgeX: number;
+        let edgeY: number;
+
+        if (Math.abs(Math.cos(angle)) * halfH > Math.abs(Math.sin(angle)) * halfW) {
+          edgeX = Math.sign(Math.cos(angle)) * halfW;
+          edgeY = edgeX * Math.tan(angle);
+        } else {
+          edgeY = Math.sign(Math.sin(angle)) * halfH;
+          edgeX = edgeY / Math.tan(angle);
+        }
+
+        const clampX = cx + edgeX;
+        const clampY = cy + edgeY;
+
+        ctx.save();
+        ctx.translate(clampX, clampY);
+        ctx.rotate(angle);
+
+        ctx.fillStyle = '#f59e0b';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(7, 0);
+        ctx.lineTo(-6, -5);
+        ctx.lineTo(-3, 0);
+        ctx.lineTo(-6, 5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.restore();
+      }
     }
   } else {
     if (activeDng.entranceTx !== undefined && activeDng.entranceTy !== undefined) {

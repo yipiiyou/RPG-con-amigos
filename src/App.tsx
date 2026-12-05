@@ -1,19 +1,35 @@
-import { Backpack, BookOpen, Send, User, Users, X } from 'lucide-react';
+import { Backpack, BookOpen, ScrollText, Send, User, Users, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { DiabloHudOverlay, type ActiveDrawerTab } from './components/DiabloHudOverlay.tsx';
 import { GrimoirePanel } from './components/GrimoirePanel.tsx';
 import { HeroPanel } from './components/HeroPanel.tsx';
 import { InventoryPanel } from './components/InventoryPanel.tsx';
 import { LobbyView } from './components/LobbyView.tsx';
+import { MobileHudOverlay } from './components/MobileHudOverlay.tsx';
 import { NpcExchangeModal } from './components/NpcExchangeModal.tsx';
 import { OptionsModal } from './components/OptionsModal.tsx';
+import { QuestsGuildPanel } from './components/QuestsGuildPanel.tsx';
 import { QuickbarAssignModal } from './components/QuickbarAssignModal.tsx';
 import { SaveSlotsModal } from './components/SaveSlotsModal.tsx';
 import { TutorialModal } from './components/TutorialModal.tsx';
+import { VoiceChatOverlay } from './components/VoiceChatOverlay.tsx';
 import { VoiceTestModal } from './components/VoiceTestModal.tsx';
 import { WorldMapModal } from './components/WorldMapModal.tsx';
 import { signInWithGoogle, signOutFirebase, subscribeAuthState } from './firebase.ts';
 import { type AudioElement, retroAudio } from './game/audio.ts';
+import { FogOfWarManager } from './game/fogOfWar.ts';
+import {
+  type GraphicsSettings,
+  loadGraphicsSettings,
+  saveGraphicsSettings,
+} from './game/graphicsSettings.ts';
+import {
+  type TouchUiPreference,
+  loadTouchUiPreference,
+  resolveIsMobileUi,
+  saveTouchUiPreference,
+} from './game/uiModeSettings.ts';
+import { VoiceChatRtcManager, type VoiceChatUiState } from './game/voiceChatRtc.ts';
 import { type AmbientZoneKey, type FootstepSurface, soundEngine } from './game/soundEngine.ts';
 import { InputManager } from './game/input.ts';
 import {
@@ -46,6 +62,10 @@ import {
   type VoiceEngineMode,
   type VoiceStatusState,
 } from './game/voiceCaster.ts';
+import {
+  type RecommendedDestination,
+  getRecommendedDestination,
+} from './shared/progression.ts';
 import { getSkillById } from './shared/skills.ts';
 import { getNpcById } from './shared/npcs.ts';
 import { RpgSimulation, getNearbyNpc } from './shared/rpgEngine.ts';
@@ -61,6 +81,7 @@ import type {
   SaveSlotId,
   SavedGameRecord,
   StatUpgradeKey,
+  VoicePeerInfo,
 } from './shared/types.ts';
 import {
   SAFE_CITIES,
@@ -121,6 +142,22 @@ export default function App() {
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [quickbarMenuSlot, setQuickbarMenuSlot] = useState<number | null>(null);
   const [flashlightOn, setFlashlightOn] = useState(true);
+  const [graphicsSettings, setGraphicsSettings] = useState<GraphicsSettings>(() =>
+    loadGraphicsSettings()
+  );
+  const [uiPreference, setUiPreference] = useState<TouchUiPreference>(() =>
+    loadTouchUiPreference()
+  );
+  const isMobileUi = resolveIsMobileUi(uiPreference);
+  const [voiceChatState, setVoiceChatState] = useState<VoiceChatUiState>({
+    active: false,
+    micReady: false,
+    micError: null,
+    muted: false,
+    deafened: false,
+    peers: [],
+  });
+  const [fpsDisplay, setFpsDisplay] = useState(60);
 
   // Save Slots & Cloud Sync state
   const [saveSlots, setSaveSlots] = useState<Record<SaveSlotId, SavedGameRecord | null>>(() =>
@@ -135,6 +172,15 @@ export default function App() {
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [selectedOnlineSaveSlotId, setSelectedOnlineSaveSlotId] = useState<SaveSlotId | null>(null);
+  const [worldLoadState, setWorldLoadState] = useState<{
+    active: boolean;
+    pct: number;
+    label: string;
+  }>({ active: false, pct: 100, label: '' });
+  const [regionAlert, setRegionAlert] = useState<{
+    kind: 'warning' | 'unlock';
+    text: string;
+  } | null>(null);
   const [viewMode, setViewMode] = useState<CameraViewMode>(() => {
     try {
       return window.localStorage.getItem('rpg_con_amigos_view_mode') === 'third'
@@ -183,10 +229,28 @@ export default function App() {
   const activeNpcIdRef = useRef<string | null>(null);
   const voiceListeningRef = useRef<boolean>(false);
   const activeSheetSlotRef = useRef<number>(0);
+  const graphicsSettingsRef = useRef<GraphicsSettings>(graphicsSettings);
+  const isMobileUiRef = useRef<boolean>(isMobileUi);
+  const voiceChatRef = useRef<VoiceChatRtcManager | null>(null);
+  const rtcPeersBufferRef = useRef<VoicePeerInfo[]>([]);
   const seenEffectIdsRef = useRef<Set<string>>(new Set());
   const playTimeSecRef = useRef<number>(0);
   const cloudUserRef = useRef(cloudUser);
   const saveToastTimerRef = useRef<number | null>(null);
+  const regionAlertTimerRef = useRef<number | null>(null);
+  const fogRef = useRef<FogOfWarManager | null>(null);
+  const lastCrosshairKeyRef = useRef<string>('');
+  const onlineRoomReqPendingRef = useRef<boolean>(false);
+  const lastOnlineAudioSnapRef = useRef<GameSnapshot | null>(null);
+  const lastOnlineHudSnapRef = useRef<GameSnapshot | null>(null);
+  const lastOnlineInputAtRef = useRef<number>(0);
+  const lastOnlineInputSigRef = useRef<string>('');
+  const cachedAimRef = useRef<{ ts: number; x: number; y: number; aim: { x: number; y: number; z: number } | null }>({
+    ts: 0,
+    x: 0,
+    y: 0,
+    aim: null,
+  });
   const voiceCallbacksRef = useRef<{
     onIncantDone: (skillId: string) => void;
     onSpellNameSpoken: (skillId: string) => void;
@@ -198,6 +262,34 @@ export default function App() {
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
+
+  useEffect(() => {
+    graphicsSettingsRef.current = graphicsSettings;
+  }, [graphicsSettings]);
+
+  useEffect(() => {
+    isMobileUiRef.current = isMobileUi;
+    inputRef.current.mouseDownLeft = false;
+    inputRef.current.mouseDownRight = false;
+    rightDragRef.current.active = false;
+    inputRef.current.resetTouchInputs();
+    if (isMobileUi && typeof document !== 'undefined' && document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+  }, [isMobileUi]);
+
+  const handleChangeGraphicsSettings = useCallback((next: GraphicsSettings) => {
+    setGraphicsSettings(next);
+    graphicsSettingsRef.current = next;
+    saveGraphicsSettings(next);
+    threeRendererRef.current?.applyGraphicsSettings(next);
+    simRef.current?.setWildEnemyPreset(next.preset);
+  }, []);
+
+  const handleChangeUiPreference = useCallback((pref: TouchUiPreference) => {
+    setUiPreference(pref);
+    saveTouchUiPreference(pref);
+  }, []);
 
   useEffect(() => {
     cloudUserRef.current = cloudUser;
@@ -214,23 +306,47 @@ export default function App() {
     }, 2600);
   }, []);
 
+  const getFogManager = useCallback(() => {
+    if (!fogRef.current) {
+      fogRef.current = new FogOfWarManager();
+    }
+    return fogRef.current;
+  }, []);
+
+  const triggerRegionAlert = useCallback((kind: 'warning' | 'unlock', text: string) => {
+    setRegionAlert({ kind, text });
+    if (regionAlertTimerRef.current !== null) {
+      window.clearTimeout(regionAlertTimerRef.current);
+    }
+    regionAlertTimerRef.current = window.setTimeout(() => {
+      setRegionAlert(null);
+      regionAlertTimerRef.current = null;
+    }, 3800);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (saveToastTimerRef.current !== null) {
         window.clearTimeout(saveToastTimerRef.current);
       }
+      if (regionAlertTimerRef.current !== null) {
+        window.clearTimeout(regionAlertTimerRef.current);
+      }
     };
   }, []);
 
-  // Auto-unlock Web Audio Context on first user pointer or keyboard interaction
+  // Auto-unlock Web Audio Context & mobile WebRTC <audio> elements on first user pointer, touch, or keyboard interaction
   useEffect(() => {
     const unlock = () => {
       soundEngine.unlock();
+      voiceChatRef.current?.resumeRemoteAudio();
     };
     window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('touchstart', unlock, { passive: true });
     window.addEventListener('keydown', unlock, { passive: true });
     return () => {
       window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
       window.removeEventListener('keydown', unlock);
     };
   }, []);
@@ -298,6 +414,31 @@ export default function App() {
     };
   }, []);
 
+  // Initialize WebRTC Discord-Style Voice Chat Manager once
+  useEffect(() => {
+    const rtc = new VoiceChatRtcManager(
+      (targetPlayerId, signal) => {
+        onlineClientRef.current?.send({
+          type: 'rtc:signal',
+          targetPlayerId,
+          signal,
+        });
+      },
+      (muted, deafened) => {
+        onlineClientRef.current?.send({
+          type: 'rtc:voice_state',
+          muted,
+          deafened,
+        });
+      },
+      (st) => setVoiceChatState(st)
+    );
+    voiceChatRef.current = rtc;
+    return () => {
+      rtc.stopRoomVoice();
+    };
+  }, []);
+
   // Connect WebSocket when user switches to Online tab
   useEffect(() => {
     if (!onlineClientRef.current) {
@@ -306,33 +447,103 @@ export default function App() {
           if (msg.type === 'room:list_result') {
             setRooms(msg.rooms);
           } else if (msg.type === 'room:error') {
+            onlineRoomReqPendingRef.current = false;
             setOnlineError(msg.message);
+          } else if (msg.type === 'room:expired') {
+            onlineRoomReqPendingRef.current = false;
+            onlineClientRef.current?.clearActiveRoomSession();
+            voiceCasterRef.current?.stop();
+            voiceChatRef.current?.stopRoomVoice();
+            rtcPeersBufferRef.current = [];
+            onlineSnapshotRef.current = null;
+            lastOnlineAudioSnapRef.current = null;
+            lastOnlineHudSnapRef.current = null;
+            setActiveRoomCode(null);
+            setOnlineError(msg.message);
+            setActiveDrawer(null);
+            setShowWorldMap(false);
+            setActiveNpcId(null);
+            setScreen('TITLE_MENU');
           } else if (msg.type === 'room:joined') {
+            onlineRoomReqPendingRef.current = false;
             setOnlineError(null);
             setActiveRoomCode(msg.code);
             setActiveRoomName(msg.roomName);
             setChat(msg.chat);
             localIdsRef.current = [msg.playerId];
             onlineSnapshotRef.current = msg.snapshot;
+            lastOnlineAudioSnapRef.current = null;
+            lastOnlineHudSnapRef.current = msg.snapshot;
             setHudSnapshot(msg.snapshot);
             const me = msg.snapshot.players.find((p) => p.id === msg.playerId);
-            if (me) threeRendererRef.current?.snapCameraTo(me.x, me.y);
-            setActiveDrawer(null);
-            try {
-              if (!window.localStorage.getItem('rpg_con_amigos_tutorial_seen')) {
-                setShowTutorial(true);
+            if (me) {
+              onlineClientRef.current?.setActiveRoomSession({
+                code: msg.code,
+                playerName: me.name,
+                classId: me.classId,
+                savedHero: me,
+              });
+            }
+            const fog = getFogManager();
+            fog.loadForScope(`online_${msg.code}`);
+            if (me) {
+              threeRendererRef.current?.snapCameraTo(me.x, me.y);
+              if (!me.activeDungeonId) {
+                fog.revealAtSimPos(me.x, me.y);
               }
-            } catch {
-              // ignore storage error
+            }
+            setActiveDrawer(null);
+            void voiceChatRef.current?.startRoomVoice(msg.playerId, rtcPeersBufferRef.current);
+            if (!msg.rejoined) {
+              try {
+                if (!window.localStorage.getItem('rpg_con_amigos_tutorial_seen')) {
+                  setShowTutorial(true);
+                }
+              } catch {
+                // ignore storage error
+              }
             }
             setScreen('PLAYING');
           } else if (msg.type === 'state:snapshot') {
-            onlineSnapshotRef.current = msg.snapshot;
+            const prevSnap = onlineSnapshotRef.current;
+            let nextSnap = msg.snapshot;
+            if (prevSnap && (msg.chestsOmitted || msg.selfStaticOmitted)) {
+              const myId = localIdsRef.current[0];
+              const prevMe = prevSnap.players.find((pl) => pl.id === myId);
+              nextSnap = {
+                ...nextSnap,
+                openedChests: msg.chestsOmitted ? prevSnap.openedChests : nextSnap.openedChests,
+                players:
+                  msg.selfStaticOmitted && prevMe
+                    ? nextSnap.players.map((pl) =>
+                        pl.id === myId
+                          ? {
+                              ...pl,
+                              learnedSkills: prevMe.learnedSkills,
+                              completedQuestIds: prevMe.completedQuestIds,
+                              discoveredWaystones: prevMe.discoveredWaystones,
+                            }
+                          : pl
+                      )
+                    : nextSnap.players,
+              };
+            }
+            onlineSnapshotRef.current = nextSnap;
           } else if (msg.type === 'chat:message') {
             setChat((prev) => [...prev.slice(-49), msg.message]);
+          } else if (msg.type === 'rtc:peers') {
+            rtcPeersBufferRef.current = msg.peers;
+            voiceChatRef.current?.syncPeers(msg.peers);
+          } else if (msg.type === 'rtc:signal') {
+            void voiceChatRef.current?.handleSignal(msg.fromPlayerId, msg.signal);
           }
         },
-        (status) => setWsStatus(status)
+        (status) => {
+          if (status === 'disconnected') {
+            onlineRoomReqPendingRef.current = false;
+          }
+          setWsStatus(status);
+        }
       );
     }
 
@@ -348,6 +559,67 @@ export default function App() {
       onlineClientRef.current?.disconnect();
     };
   }, []);
+
+  // Adaptive ~16 Hz active / 4.5 Hz idle multiplayer input sync (independent of rAF FPS)
+  useEffect(() => {
+    if (screen !== 'PLAYING' || mode !== 'online') return;
+    const intervalId = window.setInterval(() => {
+      const snap = onlineSnapshotRef.current;
+      const world3d = threeRendererRef.current;
+      const client = onlineClientRef.current;
+      if (!snap || !world3d || !client) return;
+      const myId = localIdsRef.current[0];
+      const me = snap.players.find((p) => p.id === myId);
+      if (!me) return;
+
+      const now = performance.now();
+      const cache = cachedAimRef.current;
+      const fpsAim =
+        cache.aim &&
+        now - cache.ts < 42 &&
+        Math.abs(cache.x - me.x) < 2 &&
+        Math.abs(cache.y - me.y) < 2
+          ? cache.aim
+          : world3d.getFirstPersonAimWorld(me.x, me.y);
+
+      const inputPayload = inputRef.current.getPlayer1Input(
+        'online',
+        world3d.yaw,
+        me.x,
+        me.y,
+        fpsAim,
+        world3d.getCameraRayDir()
+      );
+      const sig = `${inputPayload.moveX.toFixed(2)},${inputPayload.moveY.toFixed(2)},${inputPayload.aimX.toFixed(2)},${inputPayload.aimY.toFixed(2)},${inputPayload.basic ? 1 : 0},${inputPayload.blocking ? 1 : 0},${inputPayload.jump ? 1 : 0},${inputPayload.interact ? 1 : 0},${inputPayload.castSkillId ?? ''}`;
+      const isIdle =
+        inputPayload.moveX === 0 &&
+        inputPayload.moveY === 0 &&
+        !inputPayload.basic &&
+        !inputPayload.blocking &&
+        !inputPayload.jump &&
+        !inputPayload.interact &&
+        !inputPayload.castSkillId &&
+        !inputPayload.potionHp &&
+        !inputPayload.potionMp &&
+        !inputPayload.potionEnergy &&
+        !inputPayload.potionSmart;
+
+      if (
+        isIdle &&
+        sig === lastOnlineInputSigRef.current &&
+        now - lastOnlineInputAtRef.current < 220
+      ) {
+        return;
+      }
+
+      lastOnlineInputSigRef.current = sig;
+      lastOnlineInputAtRef.current = now;
+      client.send({ type: 'player:input', input: inputPayload });
+    }, 62);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [screen, mode]);
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -401,6 +673,28 @@ export default function App() {
 
   useEffect(() => {
     if (screen !== 'PLAYING') return;
+    const closeAllModals = () => {
+      setShowOptions(false);
+      setShowVoiceTest(false);
+      setShowWorldMap(false);
+      setShowTutorial(false);
+      setShowSaveModal(false);
+      setQuickbarMenuSlot(null);
+      setActiveNpcId(null);
+      setActiveDrawer(null);
+    };
+
+    const toggleDrawerExclusive = (tab: Exclude<ActiveDrawerTab, null>) => {
+      setShowWorldMap(false);
+      setShowOptions(false);
+      setShowVoiceTest(false);
+      setShowTutorial(false);
+      setShowSaveModal(false);
+      setQuickbarMenuSlot(null);
+      setActiveNpcId(null);
+      setActiveDrawer((cur) => (cur === tab ? null : tab));
+    };
+
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -415,14 +709,7 @@ export default function App() {
           activeNpcId ||
           activeDrawer
         ) {
-          setShowOptions(false);
-          setShowVoiceTest(false);
-          setShowWorldMap(false);
-          setShowTutorial(false);
-          setShowSaveModal(false);
-          setQuickbarMenuSlot(null);
-          setActiveNpcId(null);
-          setActiveDrawer(null);
+          closeAllModals();
         } else {
           const snap =
             modeRef.current === 'online' ? onlineSnapshotRef.current : simRef.current?.snapshot;
@@ -442,6 +729,9 @@ export default function App() {
               simRef.current.cancelCast(hero.id);
               setHudSnapshot({ ...simRef.current.snapshot });
             }
+          } else {
+            closeAllModals();
+            setShowOptions(true);
           }
         }
       } else if (
@@ -468,70 +758,25 @@ export default function App() {
           }
         }
       } else if (e.code === 'KeyM' && modeRef.current !== 'local') {
-        setActiveDrawer(null);
-        setShowOptions(false);
-        setShowVoiceTest(false);
-        setShowTutorial(false);
-        setShowSaveModal(false);
-        setQuickbarMenuSlot(null);
-        setActiveNpcId(null);
-        setShowWorldMap((v) => !v);
+        const nextMap = !showWorldMap;
+        closeAllModals();
+        setShowWorldMap(nextMap);
       } else if (e.code === 'KeyH') {
-        setActiveDrawer(null);
-        setShowWorldMap(false);
-        setShowOptions(false);
-        setShowVoiceTest(false);
-        setShowTutorial(false);
-        setShowSaveModal(false);
-        setActiveNpcId(null);
-        setQuickbarMenuSlot((cur) => (cur !== null ? null : 0));
-      } else if (e.code === 'KeyV') {
-        setShowWorldMap(false);
-        setShowOptions(false);
-        setShowVoiceTest(false);
-        setShowTutorial(false);
-        setShowSaveModal(false);
-        setQuickbarMenuSlot(null);
-        setActiveNpcId(null);
-        setActiveDrawer((cur) => (cur === 'grimoire' ? null : 'grimoire'));
+        const nextSlot = quickbarMenuSlot !== null ? null : 0;
+        closeAllModals();
+        setQuickbarMenuSlot(nextSlot);
+      } else if (e.code === 'KeyK' && modeRef.current !== 'local') {
+        toggleDrawerExclusive('grimoire');
+      } else if (e.code === 'KeyJ') {
+        toggleDrawerExclusive('quests');
       } else if (e.code === 'KeyB') {
-        setShowWorldMap(false);
-        setShowOptions(false);
-        setShowVoiceTest(false);
-        setShowTutorial(false);
-        setShowSaveModal(false);
-        setQuickbarMenuSlot(null);
-        setActiveNpcId(null);
-        setActiveDrawer((cur) => (cur === 'hero' ? null : 'hero'));
+        toggleDrawerExclusive('hero');
       } else if (e.code === 'KeyI' && modeRef.current !== 'local') {
-        setShowWorldMap(false);
-        setShowOptions(false);
-        setShowVoiceTest(false);
-        setShowTutorial(false);
-        setShowSaveModal(false);
-        setQuickbarMenuSlot(null);
-        setActiveNpcId(null);
-        setActiveDrawer((cur) => (cur === 'inventory' ? null : 'inventory'));
+        toggleDrawerExclusive('inventory');
       } else if (e.code === 'KeyC' && modeRef.current === 'online') {
-        setShowWorldMap(false);
-        setShowOptions(false);
-        setShowVoiceTest(false);
-        setShowTutorial(false);
-        setShowSaveModal(false);
-        setQuickbarMenuSlot(null);
-        setActiveNpcId(null);
-        setActiveDrawer((cur) => (cur === 'online' ? null : 'online'));
+        toggleDrawerExclusive('online');
       } else if (e.code === 'KeyT') {
         setViewMode((cur) => (cur === 'first' ? 'third' : 'first'));
-      } else if (e.code === 'KeyK') {
-        setActiveDrawer(null);
-        setShowWorldMap(false);
-        setShowOptions(false);
-        setShowVoiceTest(false);
-        setShowTutorial(false);
-        setQuickbarMenuSlot(null);
-        setActiveNpcId(null);
-        setShowSaveModal((v) => !v);
       } else if (e.code === 'KeyG') {
         const snap =
           modeRef.current === 'online' ? onlineSnapshotRef.current : simRef.current?.snapshot;
@@ -540,14 +785,9 @@ export default function App() {
         if (hero) {
           const npc = getNearbyNpc(hero);
           if (npc) {
-            setActiveDrawer(null);
-            setShowWorldMap(false);
-            setShowOptions(false);
-            setShowVoiceTest(false);
-            setShowTutorial(false);
-            setShowSaveModal(false);
-            setQuickbarMenuSlot(null);
-            setActiveNpcId((cur) => (cur === npc.id ? null : npc.id));
+            const nextNpc = activeNpcId === npc.id ? null : npc.id;
+            closeAllModals();
+            setActiveNpcId(nextNpc);
           }
         }
       }
@@ -590,16 +830,34 @@ export default function App() {
       ) {
         soundEngine.playHit();
       } else if (fx.kind === 'level_up') {
+        if (fx.text?.includes('COFRE DEL JEFE')) {
+          soundEngine.playChestUnlock();
+        } else {
+          soundEngine.playLevelUp();
+        }
+      } else if (fx.kind === 'border_warning') {
+        soundEngine.playChestLocked();
+        triggerRegionAlert('warning', fx.text || 'Zona Peligrosa: nivel insuficiente.');
+      } else if (fx.kind === 'region_unlock') {
         soundEngine.playLevelUp();
+        triggerRegionAlert('unlock', fx.text || '¡Nueva Región Desbloqueada!');
+      } else if (fx.kind === 'hit_text' && fx.text?.includes('Derrota al Jefe de la mazmorra')) {
+        soundEngine.playChestLocked();
       } else if (fx.kind === 'hit_text' && fx.text?.includes('¡CRÍT')) {
         soundEngine.playCrit();
-      } else if (fx.kind === 'hit_text' && (fx.text?.includes('Oro') || fx.text?.includes('Venta'))) {
+      } else if (fx.kind === 'hit_text' && fx.text?.includes('Oro')) {
         soundEngine.playCoins();
-      } else if (fx.kind === 'hit_text' && fx.text?.startsWith('+')) {
+      } else if (
+        fx.kind === 'hit_text' &&
+        (fx.text?.startsWith('+') ||
+          fx.text?.startsWith('Equipado:') ||
+          fx.text?.startsWith('Mochila (') ||
+          fx.text?.startsWith('Tomo ('))
+      ) {
         soundEngine.playPickup();
       }
     }
-  }, []);
+  }, [triggerRegionAlert]);
 
   // Keep VoiceCaster context synced with inspected local player
   useEffect(() => {
@@ -629,10 +887,25 @@ export default function App() {
     const startX = initialHero?.x ?? TOWN_SPAWN_TX * TILE_SIZE + TILE_SIZE / 2;
     const startY = initialHero?.y ?? TOWN_SPAWN_TY * TILE_SIZE + TILE_SIZE / 2;
 
-    const world3d = new ThreePixelWorldRenderer(mountEl, WORLD_MAP, startX, startY);
+    const world3d = new ThreePixelWorldRenderer(
+      mountEl,
+      WORLD_MAP,
+      startX,
+      startY,
+      graphicsSettingsRef.current
+    );
     world3d.setViewMode(viewModeRef.current);
     threeRendererRef.current = world3d;
     setFlashlightOn(world3d.flashlightEnabled);
+
+    let disposed = false;
+    let frameId = 0;
+
+    setWorldLoadState({ active: true, pct: 0, label: 'Iniciando mundo…' });
+    const cancelStarterChunks = world3d.initStartingChunksAsync(startX, startY, (pct, label) => {
+      if (disposed) return;
+      setWorldLoadState({ active: pct < 100, pct, label });
+    });
 
     const input = inputRef.current;
     input.attach();
@@ -640,42 +913,17 @@ export default function App() {
     const onResize = () => world3d.resize();
     window.addEventListener('resize', onResize);
 
-    let disposed = false;
-    let frameId = 0;
     let lastTime = performance.now();
     let hudSyncAcc = 0;
-    let netSendAcc = 0;
+    let minimapAcc = 0.08;
+    let fpsSyncAcc = 0;
     let footstepAcc = 0;
     let prevPrimaryBasicCd = initialHero?.basicCooldown ?? 0;
     let prevPrimaryRespawn = initialHero?.respawnTimer ?? 0;
 
     const scheduleNext = (cb: () => void) => {
       if (disposed) return;
-      if (world3d.isSoftwareGl) {
-        const gl = world3d.renderer.getContext() as WebGL2RenderingContext;
-        const sync = gl.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
-        gl.flush();
-        if (!sync) {
-          frameId = window.setTimeout(cb, 80);
-          return;
-        }
-        const poll = () => {
-          if (disposed) {
-            gl.deleteSync(sync);
-            return;
-          }
-          const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
-          if (state === gl.UNSIGNALED) {
-            frameId = window.setTimeout(poll, 5);
-          } else {
-            gl.deleteSync(sync);
-            frameId = window.setTimeout(cb, 80);
-          }
-        };
-        frameId = window.setTimeout(poll, 5);
-      } else {
-        frameId = requestAnimationFrame(cb);
-      }
+      frameId = requestAnimationFrame(cb);
     };
 
     const tick = () => {
@@ -685,7 +933,7 @@ export default function App() {
       lastTime = now;
       playTimeSecRef.current += dt;
       hudSyncAcc += dt;
-      netSendAcc += dt;
+      fpsSyncAcc += dt;
 
       if (input.consumeFlashlightToggle()) {
         setFlashlightOn(world3d.toggleFlashlight());
@@ -804,7 +1052,14 @@ export default function App() {
           prevPrimaryRespawn = primaryAfter.respawnTimer;
         }
 
-        const renderAim = primaryAfter ? world3d.getFirstPersonAimWorld(primaryAfter.x, primaryAfter.y) : fpsAim;
+        const renderAim =
+          primaryAfter &&
+          p1 &&
+          Math.hypot(primaryAfter.x - p1.x, primaryAfter.y - p1.y) < 3
+            ? fpsAim
+            : primaryAfter
+            ? world3d.getFirstPersonAimWorld(primaryAfter.x, primaryAfter.y)
+            : fpsAim;
         world3d.render(
           dt,
           sim.snapshot,
@@ -815,16 +1070,32 @@ export default function App() {
         );
         activeSnap = sim.snapshot;
 
-        if (hudSyncAcc >= 0.06) {
+        if (hudSyncAcc >= 0.11) {
           hudSyncAcc = 0;
-          setCrosshairTarget(world3d.getCrosshairTarget(sim.snapshot, localIdsRef.current[0]));
+          const nextCross = world3d.getCrosshairTarget(sim.snapshot, localIdsRef.current[0]);
+          const nextKey = nextCross
+            ? `${nextCross.kind}:${nextCross.id}:${nextCross.hp ?? ''}:${Math.round(nextCross.distanceTiles * 2)}`
+            : '';
+          if (nextKey !== lastCrosshairKeyRef.current) {
+            lastCrosshairKeyRef.current = nextKey;
+            setCrosshairTarget(nextCross);
+          }
           setHudSnapshot({ ...sim.snapshot, players: sim.snapshot.players.map((p) => ({ ...p })) });
+          if (fpsSyncAcc >= 0.36) {
+            fpsSyncAcc = 0;
+            if (graphicsSettingsRef.current.showFps) {
+              setFpsDisplay(world3d.getFps());
+            }
+          }
         }
       } else if (currentMode === 'online' && onlineSnapshotRef.current) {
         const snap = onlineSnapshotRef.current;
         const myId = localIdsRef.current[0];
         const me = snap.players.find((p) => p.id === myId);
         const fpsAim = me ? world3d.getFirstPersonAimWorld(me.x, me.y) : null;
+        if (me && fpsAim) {
+          cachedAimRef.current = { ts: now, x: me.x, y: me.y, aim: fpsAim };
+        }
 
         if (me) {
           if (prevPrimaryRespawn > 0 && me.respawnTimer <= 0) {
@@ -854,22 +1125,10 @@ export default function App() {
           }
         }
 
-        if (netSendAcc >= 0.05 && me) {
-          netSendAcc = 0;
-          onlineClientRef.current?.send({
-            type: 'player:input',
-            input: input.getPlayer1Input(
-              'online',
-              world3d.yaw,
-              me.x,
-              me.y,
-              fpsAim,
-              world3d.getCameraRayDir()
-            ),
-          });
+        if (snap !== lastOnlineAudioSnapRef.current) {
+          lastOnlineAudioSnapRef.current = snap;
+          triggerAudioFromEffects(snap);
         }
-
-        triggerAudioFromEffects(snap);
         world3d.render(
           dt,
           snap,
@@ -880,10 +1139,26 @@ export default function App() {
         );
         activeSnap = snap;
 
-        if (hudSyncAcc >= 0.06) {
+        if (hudSyncAcc >= 0.11) {
           hudSyncAcc = 0;
-          setCrosshairTarget(world3d.getCrosshairTarget(snap, myId));
-          setHudSnapshot(snap);
+          const nextCross = world3d.getCrosshairTarget(snap, myId);
+          const nextKey = nextCross
+            ? `${nextCross.kind}:${nextCross.id}:${nextCross.hp ?? ''}:${Math.round(nextCross.distanceTiles * 2)}`
+            : '';
+          if (nextKey !== lastCrosshairKeyRef.current) {
+            lastCrosshairKeyRef.current = nextKey;
+            setCrosshairTarget(nextCross);
+          }
+          if (snap !== lastOnlineHudSnapRef.current) {
+            lastOnlineHudSnapRef.current = snap;
+            setHudSnapshot(snap);
+          }
+          if (fpsSyncAcc >= 0.36) {
+            fpsSyncAcc = 0;
+            if (graphicsSettingsRef.current.showFps) {
+              setFpsDisplay(world3d.getFps());
+            }
+          }
         }
       }
 
@@ -928,6 +1203,11 @@ export default function App() {
             footstepAcc = 0.24;
           }
 
+          // Reveal Fog of War progressively in overworld
+          if (!primary.activeDungeonId) {
+            getFogManager().revealAtSimPos(primary.x, primary.y);
+          }
+
           // Continuous Zone Ambience crossfade
           let zoneKey: AmbientZoneKey = 'forest';
           if (primary.activeDungeonId) {
@@ -949,9 +1229,17 @@ export default function App() {
         }
       }
 
-      if (activeSnap && minimapCanvasRef.current) {
+      minimapAcc += dt;
+      if (minimapAcc >= 0.14 && activeSnap && minimapCanvasRef.current) {
+        minimapAcc = 0;
         const mctx = minimapCanvasRef.current.getContext('2d');
         if (mctx) {
+          const lead =
+            activeSnap.players.find((p) => localIdsRef.current.includes(p.id)) ??
+            activeSnap.players[0];
+          const recDest = lead
+            ? getRecommendedDestination(lead, Boolean(activeSnap.demonKingDefeated))
+            : null;
           drawMinimapOverlay(
             mctx,
             MINIMAP_W,
@@ -959,7 +1247,9 @@ export default function App() {
             WORLD_MAP,
             activeSnap,
             localIdsRef.current,
-            world3d.yaw
+            world3d.yaw,
+            fogRef.current,
+            recDest
           );
         }
       }
@@ -967,14 +1257,13 @@ export default function App() {
       scheduleNext(tick);
     };
 
-    if (world3d.isSoftwareGl) {
-      tick();
-    } else {
-      frameId = requestAnimationFrame(tick);
-    }
+    frameId = requestAnimationFrame(tick);
 
     return () => {
       disposed = true;
+      cancelStarterChunks();
+      fogRef.current?.flush();
+      setWorldLoadState({ active: false, pct: 100, label: '' });
       soundEngine.stopAmbience();
       soundEngine.stopCastHum();
       cancelAnimationFrame(frameId);
@@ -987,7 +1276,7 @@ export default function App() {
       world3d.dispose();
       threeRendererRef.current = null;
     };
-  }, [screen, triggerAudioFromEffects]);
+  }, [screen, triggerAudioFromEffects, getFogManager]);
 
   const handleSaveToSlot = useCallback(
     async (slotId: SaveSlotId, customTitle?: string, silent = false) => {
@@ -1009,6 +1298,7 @@ export default function App() {
         source: cu ? 'both' : 'local',
       };
       writeLocalSaveSlot(nextRecord);
+      getFogManager().saveSlotSnapshot(slotId);
       setSaveSlots((prev) => ({ ...prev, [slotId]: nextRecord }));
 
       if (cu) {
@@ -1021,7 +1311,7 @@ export default function App() {
       }
       triggerSaveToast(silent ? 'Auto-guardado' : `Guardado en ${SAVE_SLOT_LABELS[slotId]}`);
     },
-    [triggerSaveToast]
+    [triggerSaveToast, getFogManager]
   );
 
   // Auto-save every 45 seconds while playing
@@ -1084,6 +1374,7 @@ export default function App() {
 
   const handleDeleteSlot = useCallback(async (slotId: SaveSlotId) => {
     deleteLocalSaveSlot(slotId);
+    getFogManager().deleteSlotSnapshot(slotId);
     setSaveSlots((prev) => ({ ...prev, [slotId]: null }));
     setSelectedOnlineSaveSlotId((cur) => (cur === slotId ? null : cur));
     const cu = cloudUserRef.current;
@@ -1094,19 +1385,21 @@ export default function App() {
         setCloudError('No se pudo eliminar el guardado de la nube.');
       }
     }
-  }, []);
+  }, [getFogManager]);
 
   const handleLoadSavedGame = useCallback(
     (record: SavedGameRecord) => {
       if (!record.players || record.players.length === 0) return;
       voiceCasterRef.current?.stop();
       if (modeRef.current === 'online') {
+        onlineClientRef.current?.clearActiveRoomSession();
         onlineClientRef.current?.send({ type: 'room:leave' });
         onlineClientRef.current?.send({ type: 'room:list' });
       }
       const targetMode: GameMode =
         record.mode === 'local' && record.players.length >= 2 ? 'local' : 'solo';
       const sim = new RpgSimulation(targetMode);
+      sim.setWildEnemyPreset(graphicsSettingsRef.current.preset);
       sim.restoreWorldState(record.worldState);
       const ids: string[] = [];
       record.players.slice(0, targetMode === 'local' ? 2 : 1).forEach((sp, idx) => {
@@ -1115,10 +1408,15 @@ export default function App() {
         ids.push(id);
       });
       const p1 = sim.snapshot.players[0];
+      const fog = getFogManager();
+      fog.loadSlotSnapshot(record.slotId, `slot_${record.slotId}`);
       if (p1) {
         setP1Name(p1.name);
         setP1Class(p1.classId);
         threeRendererRef.current?.snapCameraTo(p1.x, p1.y);
+        if (!p1.activeDungeonId) {
+          fog.revealAtSimPos(p1.x, p1.y);
+        }
       }
       const p2 = sim.snapshot.players[1];
       if (p2) {
@@ -1144,7 +1442,7 @@ export default function App() {
       setScreen('PLAYING');
       triggerSaveToast(`Cargado: ${record.title}`);
     },
-    [triggerSaveToast]
+    [triggerSaveToast, getFogManager]
   );
 
   const handleQuickContinue = useCallback(() => {
@@ -1168,6 +1466,7 @@ export default function App() {
 
   const handleStartLocalOrSolo = () => {
     const sim = new RpgSimulation(mode);
+    sim.setWildEnemyPreset(graphicsSettingsRef.current.preset);
     const id1 = 'local_p1';
     sim.addPlayer(id1, p1Name.trim() || 'Héroe 1', p1Class);
     const ids = [id1];
@@ -1178,6 +1477,7 @@ export default function App() {
     }
     simRef.current = sim;
     localIdsRef.current = ids;
+    getFogManager().resetToStarter(`${mode}_session`);
     playTimeSecRef.current = 0;
     seenEffectIdsRef.current.clear();
     setShowWorldMap(false);
@@ -1196,46 +1496,67 @@ export default function App() {
   };
 
   const handleCreateOnlineRoom = () => {
+    if (onlineRoomReqPendingRef.current) return;
+    onlineRoomReqPendingRef.current = true;
+    window.setTimeout(() => {
+      onlineRoomReqPendingRef.current = false;
+    }, 3500);
     setOnlineError(null);
     const chosenSave = selectedOnlineSaveSlotId ? saveSlots[selectedOnlineSaveSlotId] : null;
     playTimeSecRef.current = chosenSave?.playTimeSec ?? 0;
-    onlineClientRef.current?.send({
+    const client = onlineClientRef.current;
+    client?.send({
       type: 'room:create',
       roomName: roomName.trim() || 'Sala RPG con amigos',
       playerName: p1Name.trim() || 'Héroe',
       classId: p1Class,
       maxPlayers,
       savedHero: chosenSave?.players[0],
+      sessionToken: client.getSessionToken(),
     });
   };
 
   const handleJoinOnlineRoom = (code: string) => {
+    if (onlineRoomReqPendingRef.current) return;
+    onlineRoomReqPendingRef.current = true;
+    window.setTimeout(() => {
+      onlineRoomReqPendingRef.current = false;
+    }, 3500);
     setOnlineError(null);
     const chosenSave = selectedOnlineSaveSlotId ? saveSlots[selectedOnlineSaveSlotId] : null;
     playTimeSecRef.current = chosenSave?.playTimeSec ?? 0;
-    onlineClientRef.current?.send({
+    const client = onlineClientRef.current;
+    client?.send({
       type: 'room:join',
       code: code.toUpperCase(),
       playerName: p1Name.trim() || 'Héroe',
       classId: p1Class,
       savedHero: chosenSave?.players[0],
+      sessionToken: client.getSessionToken(),
     });
   };
 
   const handleLeaveGame = () => {
     void handleSaveToSlot('autosave', undefined, true);
+    fogRef.current?.flush();
     voiceCasterRef.current?.stop();
+    voiceChatRef.current?.stopRoomVoice();
+    rtcPeersBufferRef.current = [];
+    onlineClientRef.current?.clearActiveRoomSession();
     if (mode === 'online') {
       onlineClientRef.current?.send({ type: 'room:leave' });
       onlineClientRef.current?.send({ type: 'room:list' });
     }
     simRef.current = null;
     onlineSnapshotRef.current = null;
+    lastOnlineAudioSnapRef.current = null;
+    lastOnlineHudSnapRef.current = null;
     setActiveRoomCode(null);
     setShowWorldMap(false);
     setShowSaveModal(false);
     setActiveNpcId(null);
     setActiveDrawer(null);
+    setRegionAlert(null);
     setScreen('TITLE_MENU');
   };
 
@@ -1421,10 +1742,10 @@ export default function App() {
   const handleSellInventory = (playerId: string, itemId: string) => {
     if (mode === 'online') {
       onlineClientRef.current?.send({ type: 'player:sell_inventory', itemId });
-      soundEngine.playCoins();
+      soundEngine.playPickup();
     } else if (simRef.current) {
       if (simRef.current.sellInventoryItem(playerId, itemId)) {
-        soundEngine.playCoins();
+        soundEngine.playPickup();
         setHudSnapshot({ ...simRef.current.snapshot });
       }
     }
@@ -1697,6 +2018,7 @@ export default function App() {
       onlineClientRef.current?.send({ type: 'room:reset_world' });
     } else if (simRef.current) {
       simRef.current.resetWorld();
+      getFogManager().resetToStarter(getFogManager().getScopeKey());
       threeRendererRef.current?.snapCameraTo(
         TOWN_SPAWN_TX * TILE_SIZE + TILE_SIZE / 2,
         TOWN_SPAWN_TY * TILE_SIZE + TILE_SIZE / 2
@@ -1804,6 +2126,8 @@ export default function App() {
           onRefreshRooms={() => onlineClientRef.current?.send({ type: 'room:list' })}
           onOpenOptions={() => setShowOptions(true)}
           onOpenVoiceTest={() => setShowVoiceTest(true)}
+          uiPreference={uiPreference}
+          onChangeUiPreference={handleChangeUiPreference}
         />
         {showSaveModal && (
           <SaveSlotsModal
@@ -1838,6 +2162,10 @@ export default function App() {
               setShowOptions(false);
               setShowVoiceTest(true);
             }}
+            graphicsSettings={graphicsSettings}
+            onChangeGraphicsSettings={handleChangeGraphicsSettings}
+            uiPreference={uiPreference}
+            onChangeUiPreference={handleChangeUiPreference}
             onClose={() => setShowOptions(false)}
           />
         )}
@@ -1886,11 +2214,16 @@ export default function App() {
             (b.dungeonId ?? null) === (inspectedPlayer.activeDungeonId ?? null)
         )
       : [];
+  const recommendedDest: RecommendedDestination | null = inspectedPlayer
+    ? getRecommendedDestination(inspectedPlayer, Boolean(hudSnapshot?.demonKingDefeated))
+    : null;
 
   return (
     <div
       ref={stageRef}
-      className="fixed inset-0 w-screen h-screen overflow-hidden bg-[#070b11] text-[#e6edf3] select-none cursor-crosshair"
+      className={`fixed inset-0 w-screen h-dvh overflow-hidden bg-[#070b11] text-[#e6edf3] select-none touch-none ${
+        isMobileUi ? 'cursor-default' : 'cursor-crosshair'
+      }`}
       onContextMenu={(e) => {
         e.preventDefault();
         if (!rightDragRef.current.moved) {
@@ -1902,6 +2235,7 @@ export default function App() {
         }
       }}
       onMouseMove={(e) => {
+        if (isMobileUiRef.current) return;
         if (document.pointerLockElement === threeRendererRef.current?.renderer.domElement) {
           return;
         }
@@ -1923,6 +2257,7 @@ export default function App() {
       }}
       onMouseDown={(e) => {
         soundEngine.unlock();
+        if (isMobileUiRef.current) return;
         if (e.button === 2) {
           inputRef.current.mouseDownRight = true;
           rightDragRef.current = {
@@ -1938,6 +2273,7 @@ export default function App() {
           if (
             canvasEl &&
             document.pointerLockElement !== canvasEl &&
+            !worldLoadState.active &&
             !showOptions &&
             !showVoiceTest &&
             !showWorldMap &&
@@ -1986,8 +2322,8 @@ export default function App() {
       {/* Fullscreen Isolated WebGL 3D Viewport */}
       <div ref={threeMountRef} className="w-full h-full" />
 
-      {/* Diablo-Style In-Screen HUD Overlay (Zero Outside HUD) */}
-      {inspectedPlayer && (
+      {/* PC Diablo-Style HUD Overlay (Completely hidden in Mobile Mode) */}
+      {inspectedPlayer && !isMobileUi && (
         <DiabloHudOverlay
           mode={mode}
           player={inspectedPlayer}
@@ -2112,13 +2448,190 @@ export default function App() {
             setShowSaveModal(true);
           }}
           saveToast={saveToast}
+          showFps={graphicsSettings.showFps}
+          fpsDisplay={fpsDisplay}
+          isMobileUi={false}
+          recommendedDest={recommendedDest}
+          cameraYaw={threeRendererRef.current?.yaw ?? 0}
+          regionAlert={regionAlert}
         />
       )}
 
-      {/* Standalone Dedicated Menus: Grimorio [V], Héroe [B], Inventario [I], Grupo [C] */}
+      {/* PC Discord-Style Voice Chat Mini-Overlay (Hidden in Mobile Mode) */}
+      {mode === 'online' && !isMobileUi && (
+        <VoiceChatOverlay
+          voiceChat={voiceChatState}
+          compact={false}
+          onToggleMute={() => voiceChatRef.current?.setMuted(!voiceChatState.muted)}
+          onToggleDeafen={() => voiceChatRef.current?.setDeafened(!voiceChatState.deafened)}
+          onEnableMic={() => void voiceChatRef.current?.ensureChatMicTrack()}
+          onChangePeerVolume={(peerId, vol) => voiceChatRef.current?.setPeerVolume(peerId, vol)}
+        />
+      )}
+
+      {/* Completely Dedicated Mobile HUD & Touch Controls */}
+      {isMobileUi && inspectedPlayer && (
+        <MobileHudOverlay
+          mode={mode}
+          player={inspectedPlayer}
+          totalOnlinePlayers={hudSnapshot?.players.length ?? 0}
+          activeRoomCode={activeRoomCode}
+          copiedCode={copiedCode}
+          onCopyCode={handleCopyCode}
+          currentZone={currentZone}
+          activeDungeon={activeDungeon}
+          safeCityHere={safeCityHere}
+          myDeathBags={myDeathBags}
+          crosshairTarget={crosshairTarget}
+          nearbyNpc={nearbyNpc}
+          voiceState={voiceState}
+          voiceChat={voiceChatState}
+          flashlightOn={flashlightOn}
+          viewMode={viewMode}
+          audioEnabled={audioEnabled}
+          isFullscreen={isFullscreen}
+          showFps={graphicsSettings.showFps}
+          fpsDisplay={fpsDisplay}
+          recommendedDest={recommendedDest}
+          cameraYaw={threeRendererRef.current?.yaw ?? 0}
+          regionAlert={regionAlert}
+          saveToast={saveToast}
+          controlsHidden={Boolean(
+            showOptions ||
+              showVoiceTest ||
+              showWorldMap ||
+              showTutorial ||
+              showSaveModal ||
+              quickbarMenuSlot !== null ||
+              activeNpcId ||
+              activeDrawer
+          )}
+          minimapCanvasRef={minimapCanvasRef}
+          minimapW={MINIMAP_W}
+          minimapH={MINIMAP_H}
+          onJoystickMove={(r, b) => inputRef.current.setTouchJoystick(r, b)}
+          onCameraRotate={(dYaw, dPitch) => threeRendererRef.current?.rotateCamera(dYaw, dPitch)}
+          onBasicChange={(down) => {
+            soundEngine.unlock();
+            inputRef.current.touchBasic = down;
+          }}
+          onBlockChange={(down) => {
+            inputRef.current.touchBlocking = down;
+          }}
+          onJumpChange={(down) => {
+            inputRef.current.touchJump = down;
+          }}
+          onInteractChange={(down) => {
+            inputRef.current.touchInteract = down;
+          }}
+          onSelectSkill={handleSelectSkill}
+          onCancelCast={handleCancelCast}
+          onStopChannel={handleStopChannel}
+          onUsePotion={handleUsePotion}
+          onOpenQuickbarMenu={(slotIdx) => {
+            setActiveDrawer(null);
+            setShowWorldMap(false);
+            setShowOptions(false);
+            setShowVoiceTest(false);
+            setShowTutorial(false);
+            setShowSaveModal(false);
+            setActiveNpcId(null);
+            setQuickbarMenuSlot(slotIdx);
+          }}
+          onToggleSpellVoice={handleToggleVoice}
+          onOpenVoiceTest={() => {
+            setActiveDrawer(null);
+            setShowWorldMap(false);
+            setShowOptions(false);
+            setShowTutorial(false);
+            setShowSaveModal(false);
+            setQuickbarMenuSlot(null);
+            setActiveNpcId(null);
+            setShowVoiceTest(true);
+          }}
+          onToggleRtcMute={() => voiceChatRef.current?.setMuted(!voiceChatState.muted)}
+          onToggleRtcDeafen={() => voiceChatRef.current?.setDeafened(!voiceChatState.deafened)}
+          onEnableRtcMic={() => void voiceChatRef.current?.ensureChatMicTrack()}
+          onChangePeerVolume={(peerId, vol) => voiceChatRef.current?.setPeerVolume(peerId, vol)}
+          onToggleDrawer={(tab) => {
+            setShowWorldMap(false);
+            setShowOptions(false);
+            setShowVoiceTest(false);
+            setShowTutorial(false);
+            setShowSaveModal(false);
+            setQuickbarMenuSlot(null);
+            setActiveNpcId(null);
+            setActiveDrawer((cur) => (cur === tab ? null : tab));
+          }}
+          onOpenWorldMap={() => {
+            setActiveDrawer(null);
+            setShowOptions(false);
+            setShowVoiceTest(false);
+            setShowTutorial(false);
+            setShowSaveModal(false);
+            setQuickbarMenuSlot(null);
+            setActiveNpcId(null);
+            setShowWorldMap(true);
+          }}
+          onOpenOptions={() => {
+            setActiveDrawer(null);
+            setShowWorldMap(false);
+            setShowVoiceTest(false);
+            setShowTutorial(false);
+            setShowSaveModal(false);
+            setQuickbarMenuSlot(null);
+            setActiveNpcId(null);
+            setShowOptions(true);
+          }}
+          onOpenSaveMenu={() => {
+            setActiveDrawer(null);
+            setShowWorldMap(false);
+            setShowOptions(false);
+            setShowVoiceTest(false);
+            setShowTutorial(false);
+            setQuickbarMenuSlot(null);
+            setActiveNpcId(null);
+            setShowSaveModal(true);
+          }}
+          onOpenTutorial={() => {
+            setActiveDrawer(null);
+            setShowWorldMap(false);
+            setShowOptions(false);
+            setShowVoiceTest(false);
+            setShowSaveModal(false);
+            setQuickbarMenuSlot(null);
+            setActiveNpcId(null);
+            setShowTutorial(true);
+          }}
+          onOpenNpc={(npcId) => {
+            setActiveDrawer(null);
+            setShowWorldMap(false);
+            setShowOptions(false);
+            setShowVoiceTest(false);
+            setShowTutorial(false);
+            setShowSaveModal(false);
+            setQuickbarMenuSlot(null);
+            setActiveNpcId(npcId);
+          }}
+          onRest={(pid) => handleRest(pid)}
+          onToggleFlashlight={() => {
+            if (threeRendererRef.current) {
+              setFlashlightOn(threeRendererRef.current.toggleFlashlight());
+            }
+          }}
+          onToggleViewMode={handleToggleViewMode}
+          onToggleAudio={toggleAudio}
+          onToggleFullscreen={toggleFullscreen}
+          onResetWorld={handleResetWorld}
+          onLeaveGame={handleLeaveGame}
+        />
+      )}
+
+      {/* Standalone Dedicated Menus: Inventario [I], Héroe [B], Grimorio [K], Misiones/Gremio [J], Grupo [C] */}
       {activeDrawer && inspectedPlayer && activeDrawer === 'online' && (
         <div
-          className="fixed top-14 right-3 bottom-24 z-40 w-[360px] max-w-[calc(100vw-24px)] bg-[#0b1018]/97 border-2 border-[#b98942]/70 rounded-xl shadow-2xl flex flex-col overflow-hidden cursor-default"
+          className="fixed top-14 right-2 sm:right-3 bottom-16 sm:bottom-24 z-40 w-[min(360px,calc(100vw-16px))] bg-[#0b1018]/97 border-2 border-[#b98942]/70 rounded-xl shadow-2xl flex flex-col overflow-hidden cursor-default touch-none"
+          onTouchStart={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >
           <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-[#101622] border-b border-[#30363d] shrink-0">
@@ -2131,13 +2644,13 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveDrawer(null)}
-              className="p-1 rounded bg-[#0d1117] border border-[#30363d] hover:border-red-400 text-[#e6edf3] cursor-pointer shrink-0"
+              className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-1.5 rounded bg-[#0d1117] border border-[#30363d] hover:border-red-400 text-[#e6edf3] flex items-center justify-center cursor-pointer shrink-0"
               aria-label="Cerrar menú"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
-          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
+          <div className="flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain p-3 space-y-3">
             {mode === 'online' && hudSnapshot && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between text-xs font-semibold text-[#8b949e]">
@@ -2162,7 +2675,7 @@ export default function App() {
                 </div>
 
                 <div className="pt-2 border-t border-[#30363d] space-y-2">
-                  <div className="h-44 overflow-y-auto space-y-1 text-xs bg-[#0d1117] border border-[#30363d] rounded p-2">
+                  <div className="h-44 overflow-y-auto touch-pan-y overscroll-contain space-y-1 text-xs bg-[#0d1117] border border-[#30363d] rounded p-2">
                     {chat.map((c) => (
                       <div key={c.id} className={c.system ? 'text-amber-400/90' : 'text-[#c9d1d9]'}>
                         {!c.system && (
@@ -2198,12 +2711,13 @@ export default function App() {
 
       {activeDrawer && inspectedPlayer && activeDrawer !== 'online' && (
         <div
-          className="fixed inset-0 z-40 bg-black/78 flex items-center justify-center p-2 sm:p-4 cursor-default"
+          className="fixed inset-0 z-40 bg-black/78 flex items-center justify-center p-1.5 sm:p-4 cursor-default touch-none"
+          onTouchStart={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={() => setActiveDrawer(null)}
         >
           <div
-            className="w-full max-w-6xl h-[min(92vh,820px)] bg-[#0b1018] border-2 border-[#b98942]/70 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden"
+            className="w-full max-w-6xl h-[min(92dvh,820px)] bg-[#0b1018] border-2 border-[#b98942]/70 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-[#101622] border-b border-[#30363d] shrink-0">
@@ -2212,7 +2726,7 @@ export default function App() {
                   <>
                     <BookOpen className="w-4 h-4 text-sky-400 shrink-0" />
                     <h2 className="font-pixel text-xs sm:text-sm text-amber-400 truncate">
-                      Grimorio de Conjuros [V]
+                      Grimorio de Conjuros y Voz{mode !== 'local' ? ' [K]' : ''}
                     </h2>
                   </>
                 )}
@@ -2228,7 +2742,15 @@ export default function App() {
                   <>
                     <Backpack className="w-4 h-4 text-emerald-400 shrink-0" />
                     <h2 className="font-pixel text-xs sm:text-sm text-amber-400 truncate">
-                      Inventario y Mochila{mode !== 'local' ? ' [I]' : ''}
+                      Inventario y Equipo{mode !== 'local' ? ' [I]' : ''}
+                    </h2>
+                  </>
+                )}
+                {activeDrawer === 'quests' && (
+                  <>
+                    <ScrollText className="w-4 h-4 text-amber-300 shrink-0" />
+                    <h2 className="font-pixel text-xs sm:text-sm text-amber-400 truncate">
+                      Misiones y Gremio [J]
                     </h2>
                   </>
                 )}
@@ -2265,8 +2787,6 @@ export default function App() {
                 <HeroPanel
                   player={inspectedPlayer}
                   onUpgradeStat={handleUpgradeStat}
-                  onUnequipSlot={handleUnequipSlot}
-                  onOpenInventory={() => setActiveDrawer('inventory')}
                 />
               )}
 
@@ -2281,8 +2801,11 @@ export default function App() {
                   onDropInventory={handleDropInventory}
                   onUsePotion={handleUsePotion}
                   onAssignQuickbarSlot={handleSetQuickbarSlot}
-                  onOpenHero={() => setActiveDrawer('hero')}
                 />
+              )}
+
+              {activeDrawer === 'quests' && (
+                <QuestsGuildPanel player={inspectedPlayer} />
               )}
             </div>
           </div>
@@ -2295,6 +2818,9 @@ export default function App() {
             player={inspectedPlayer}
             dungeons={hudSnapshot?.dungeons ?? []}
             deathBags={hudSnapshot?.deathBags ?? []}
+            fog={fogRef.current}
+            recommendedDest={recommendedDest}
+            demonKingDefeated={Boolean(hudSnapshot?.demonKingDefeated)}
             onClose={() => setShowWorldMap(false)}
             onTeleport={(waystoneId) => handleTeleportWaystone(inspectedPlayer.id, waystoneId)}
             onRest={() => handleRest(inspectedPlayer.id)}
@@ -2368,6 +2894,10 @@ export default function App() {
               setShowOptions(false);
               setShowVoiceTest(true);
             }}
+            graphicsSettings={graphicsSettings}
+            onChangeGraphicsSettings={handleChangeGraphicsSettings}
+            uiPreference={uiPreference}
+            onChangeUiPreference={handleChangeUiPreference}
             onClose={() => setShowOptions(false)}
           />
         </div>
@@ -2404,6 +2934,28 @@ export default function App() {
           onDeleteSlot={handleDeleteSlot}
           onClose={() => setShowSaveModal(false)}
         />
+      )}
+      {worldLoadState.active && (
+        <div
+          className="fixed inset-0 z-50 bg-[#070b11]/95 flex flex-col items-center justify-center p-6 pointer-events-auto cursor-default"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="w-full max-w-md bg-[#0b1018] border-2 border-[#b98942]/80 rounded-xl p-5 shadow-2xl space-y-3 text-center">
+            <div className="font-pixel text-sm sm:text-base text-amber-300">
+              Cargando Continente por Sectores
+            </div>
+            <div className="w-full h-3 bg-[#161b22] border border-[#30363d] rounded overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-amber-500 via-yellow-400 to-emerald-400 transition-[width] duration-100"
+                style={{ width: `${Math.max(4, Math.min(100, worldLoadState.pct))}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-xs font-mono-num text-[#c9d1d9]">
+              <span className="truncate">{worldLoadState.label}</span>
+              <span className="text-amber-300 font-bold shrink-0">{worldLoadState.pct}%</span>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

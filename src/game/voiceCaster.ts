@@ -1,5 +1,7 @@
 import { getIncantationForMastery, getSkillById } from '../shared/skills.ts';
 import type { HeroClassId, PendingCastState, SkillDefinition } from '../shared/types.ts';
+import { sharedMic } from './micPipeline.ts';
+import { resolveApiUrl, resolveVoiceWsUrl } from './onlineClient.ts';
 
 export type VoiceDialect = 'auto' | 'es-MX' | 'es-ES' | 'es-AR' | 'es-CO' | 'es-US';
 export type VoiceEngineMode = 'live' | 'browser';
@@ -288,7 +290,7 @@ export async function transcribeAudioClip(
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   const audioBase64 = btoa(binary);
-  const res = await fetch('/api/voice/transcribe', {
+  const res = await fetch(resolveApiUrl('/api/voice/transcribe'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -315,8 +317,9 @@ export class VoiceIncantationCaster {
   private deviceId = '';
   private recognition: SpeechRecognitionLike | null = null;
 
-  // Live server audio capture & WS state
+  // Live server audio capture & WS state (uses cloned stream + shared AudioContext)
   private liveStream: MediaStream | null = null;
+  private liveSourceNode: MediaStreamAudioSourceNode | null = null;
   private liveAudioCtx: AudioContext | null = null;
   private liveProcessor: ScriptProcessorNode | null = null;
   private liveSilenceGain: GainNode | null = null;
@@ -828,12 +831,14 @@ export class VoiceIncantationCaster {
     this.startLoops();
     this.emitState();
 
-    if (!this.micPrimed && typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+    if (
+      !this.micPrimed &&
+      !sharedMic.hasActiveMasterStream() &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getUserMedia === 'function'
+    ) {
       try {
-        const probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        for (const track of probeStream.getTracks()) {
-          track.stop();
-        }
+        await sharedMic.acquireStream('spellVoice', this.deviceId);
         this.micPrimed = true;
       } catch (err) {
         const errName = (err as { name?: string })?.name ?? '';
@@ -896,27 +901,7 @@ export class VoiceIncantationCaster {
 
     let stream: MediaStream;
     try {
-      const baseConstraints: MediaTrackConstraints = {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      };
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: this.deviceId
-            ? { ...baseConstraints, deviceId: { exact: this.deviceId } }
-            : baseConstraints,
-        });
-      } catch (err) {
-        const errName = (err as { name?: string })?.name ?? '';
-        if (errName === 'OverconstrainedError' && this.deviceId) {
-          this.deviceId = '';
-          this.state.deviceId = '';
-          stream = await navigator.mediaDevices.getUserMedia({ audio: baseConstraints });
-        } else {
-          throw err;
-        }
-      }
+      stream = await sharedMic.acquireStream('spellVoice', this.deviceId);
     } catch (err) {
       const errName = (err as { name?: string })?.name ?? '';
       if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
@@ -936,7 +921,7 @@ export class VoiceIncantationCaster {
     }
 
     if (!this.shouldListen || sessionId !== this.activeSessionId) {
-      for (const track of stream.getTracks()) track.stop();
+      sharedMic.releaseStream('spellVoice');
       return;
     }
 
@@ -944,15 +929,7 @@ export class VoiceIncantationCaster {
     this.micPrimed = true;
     this.state.audioStarted = true;
 
-    const AudioCtxCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    let ctx: AudioContext;
-    try {
-      ctx = new AudioCtxCtor({ sampleRate: 16000 });
-    } catch {
-      ctx = new AudioCtxCtor();
-    }
+    const ctx = sharedMic.getSharedAudioContext();
     this.liveAudioCtx = ctx;
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
@@ -986,6 +963,7 @@ export class VoiceIncantationCaster {
     source.connect(processor);
     processor.connect(silenceGain);
     silenceGain.connect(ctx.destination);
+    this.liveSourceNode = source;
     this.liveProcessor = processor;
     this.liveSilenceGain = silenceGain;
 
@@ -1004,8 +982,7 @@ export class VoiceIncantationCaster {
       this.liveWs = null;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws-voice`;
+    const wsUrl = resolveVoiceWsUrl();
     const ws = new WebSocket(wsUrl);
     this.liveWs = ws;
     this.liveSessionReady = false;
@@ -1230,6 +1207,14 @@ export class VoiceIncantationCaster {
       }
       this.liveWs = null;
     }
+    if (this.liveSourceNode) {
+      try {
+        this.liveSourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.liveSourceNode = null;
+    }
     if (this.liveProcessor) {
       try {
         this.liveProcessor.onaudioprocess = null;
@@ -1247,16 +1232,9 @@ export class VoiceIncantationCaster {
       }
       this.liveSilenceGain = null;
     }
-    if (this.liveStream) {
-      for (const track of this.liveStream.getTracks()) {
-        track.stop();
-      }
-      this.liveStream = null;
-    }
-    if (this.liveAudioCtx) {
-      this.liveAudioCtx.close().catch(() => {});
-      this.liveAudioCtx = null;
-    }
+    this.liveStream = null;
+    this.liveAudioCtx = null;
+    sharedMic.releaseStream('spellVoice');
     this.liveRmsLevel = 0;
     this.liveSessionReady = false;
     this.state.liveConnected = false;

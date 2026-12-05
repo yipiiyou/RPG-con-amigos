@@ -79,7 +79,7 @@ export function GrimoirePanel({
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#30363d]">
           <div className="min-w-0">
             <div className="font-pixel text-xs sm:text-sm text-amber-400">
-              Grimorio de Conjuros
+              Grimorio de Conjuros y Voz [K]
             </div>
             <div className="text-[11px] text-[#8b949e] truncate">
               {learnedList.length}{' '}
@@ -201,7 +201,7 @@ export function GrimoirePanel({
       </div>
 
       {/* Internal Multi-Column Scrollable Learned Spells Grid */}
-      <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+      <div className="flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain pr-1">
         {filteredList.length === 0 ? (
           <div className="text-xs text-[#8b949e] text-center py-10 bg-[#0d1117] border border-[#30363d] rounded-lg">
             No se encontraron habilidades aprendidas con ese filtro.

@@ -1,0 +1,15 @@
+{
+	"appId": "com.valenfall.rpgconamigos",
+	"appName": "RPG con mis amigos",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "http",
+		"hostname": "localhost",
+		"cleartext": true
+	},
+	"android": {
+		"allowMixedContent": true,
+		"webContentsDebuggingEnabled": false,
+		"backgroundColor": "#070b11"
+	}
+}

@@ -14,10 +14,12 @@ import type {
 import {
   type MonsterElementVariant,
   type OrganicCharacterFaceVariant,
+  createGuildFloatingIconTexture,
   createHandMagicCircleTexture,
   createTextBadgeTexture,
   getBuildingWallPbr,
   getElementalMonsterPbr,
+  getGuildEmblemTexture,
   getHeroSurfacePbr,
   getMonsterSurfacePbr,
   getOrganicCharacterFaceTexture,
@@ -25,8 +27,12 @@ import {
   getPixelWindowTexture,
   getRoofShinglePbr,
   getTerrainPbrTextures,
+  getRoadSignTexture,
+  getBorderBarrierTexture,
+  getBorderSignTexture,
 } from './threeTextures.ts';
 import type { SkillElement } from '../shared/types.ts';
+import type { WorldBorderGate, WorldSignpost } from '../shared/progression.ts';
 import { buildArcSlashRibbonMesh } from './combatVFX.ts';
 
 export const SIM_TILE_WORLD_UNITS = 2.0;
@@ -370,6 +376,22 @@ function createHairLockGeo(): THREE.BufferGeometry {
   return geo;
 }
 
+function createGablePedimentGeo(): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.5, 0);
+  shape.lineTo(0.5, 0);
+  shape.lineTo(0, 1);
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 1,
+    bevelEnabled: false,
+    steps: 1,
+  });
+  geo.translate(0, 0, -0.5);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 const sharedGeo = {
   unitBox: new THREE.BoxGeometry(1, 1, 1),
   capsuleLimb: new THREE.CapsuleGeometry(0.11, 0.34, 6, 14),
@@ -392,6 +414,7 @@ const sharedGeo = {
   cylinder: new THREE.CylinderGeometry(0.5, 0.5, 1, 20),
   cone: new THREE.ConeGeometry(0.5, 1, 18),
   roofPyramid4: new THREE.ConeGeometry(0.74, 1, 4),
+  gablePediment: createGablePedimentGeo(),
   facetedRock: new THREE.DodecahedronGeometry(0.5, 1),
   ringGround: new THREE.RingGeometry(0.68, 0.84, 36),
   castGround: new THREE.RingGeometry(0.9, 1.12, 36),
@@ -411,6 +434,48 @@ const sharedGeo = {
   twistedStaff: createTwistedStaffGeo(),
   capeDrape: createCapeGeo(),
 };
+
+for (const g of Object.values(sharedGeo)) {
+  g.userData.isCachedGeometry = true;
+}
+
+export const geometryCache = new Map<string, THREE.BufferGeometry>();
+export const materialCache = new Map<string, THREE.Material>();
+
+export function getCachedGeometry<T extends THREE.BufferGeometry>(
+  key: string,
+  factory: () => T
+): T {
+  const existing = geometryCache.get(key);
+  if (existing) return existing as T;
+  const created = factory();
+  created.userData.isCachedGeometry = true;
+  geometryCache.set(key, created);
+  return created;
+}
+
+export function getCachedMaterial<T extends THREE.Material>(
+  key: string,
+  factory: () => T
+): T {
+  const existing = materialCache.get(key);
+  if (existing) return existing as T;
+  const created = factory();
+  created.userData.isCachedMaterial = true;
+  materialCache.set(key, created);
+  return created;
+}
+
+export function disposeWorldCaches(): void {
+  for (const geo of geometryCache.values()) {
+    geo.dispose();
+  }
+  geometryCache.clear();
+  for (const mat of materialCache.values()) {
+    mat.dispose();
+  }
+  materialCache.clear();
+}
 
 export function getArmorVisualKey(armor?: Item | null): string {
   if (!armor) return 'none';
@@ -439,7 +504,7 @@ export function getBootsVisualKey(boots?: Item | null): string {
 
 /**
  * Disposes only unique Material instances attached to a character/viewmodel group.
- * Never disposes sharedGeo BufferGeometries!
+ * Never disposes sharedGeo BufferGeometries or cached materials!
  */
 export function disposeGroupMaterials(root: THREE.Object3D): void {
   const mats = new Set<THREE.Material>();
@@ -447,8 +512,10 @@ export function disposeGroupMaterials(root: THREE.Object3D): void {
     const mesh = obj as THREE.Mesh;
     if (!mesh.material) return;
     if (Array.isArray(mesh.material)) {
-      for (const m of mesh.material) mats.add(m);
-    } else {
+      for (const m of mesh.material) {
+        if (!m.userData?.isCachedMaterial) mats.add(m);
+      }
+    } else if (!mesh.material.userData?.isCachedMaterial) {
       mats.add(mesh.material);
     }
   });
@@ -833,6 +900,7 @@ function makeMat(
     transparent?: boolean;
     opacity?: number;
     flatShading?: boolean;
+    side?: THREE.Side;
   } = {}
 ): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({
@@ -852,6 +920,7 @@ function makeMat(
     transparent: opts.transparent ?? false,
     opacity: opts.opacity ?? 1,
     flatShading: opts.flatShading ?? false,
+    side: opts.side ?? THREE.FrontSide,
   });
 }
 
@@ -3570,6 +3639,44 @@ export function buildNpcRig(npc: NpcDefinition): ArticulatedActorRig {
   } else if (npc.role === 'mage_master' || npc.role === 'healer_master' || npc.role === 'chronicle_sage') {
     addGeoPart(bodyGroup, sharedGeo.cylinder, 0.4, 0.74, 0.32, 0, 0.85, 0, tunicMat, hitMats);
     addGeoPart(bodyGroup, sharedGeo.cylinder, 0.43, 0.05, 0.35, 0, 0.49, 0, trimMat, hitMats);
+  } else if (npc.role === 'guild_registrar') {
+    // Master-rank flowing royal mantle/cape, gilded shoulder clasps, tailored coat tails & chest Guild insignia
+    const capeColor = tunicColor === 0x991b1b ? 0x7f1d1d : 0x064e3b;
+    const capeMat = makeMat(capeColor, {
+      map: clothPbr.map,
+      bumpMap: clothPbr.bumpMap,
+      roughness: 0.58,
+      metalness: 0.14,
+      side: THREE.DoubleSide,
+    });
+    const goldBadgeMat = makeMat(0xfbbf24, {
+      map: brassPbr.map,
+      bumpMap: brassPbr.bumpMap,
+      roughness: 0.18,
+      metalness: 0.94,
+      emissive: 0x78350f,
+      emissiveIntensity: 0.28,
+    });
+    const emblemGemMat = makeMat(0x34d399, {
+      emissive: 0x10b981,
+      emissiveIntensity: 1.4,
+      roughness: 0.15,
+    });
+    // Flowing Master Cape + collar + golden shoulder clasps
+    addGeoPart(bodyGroup, sharedGeo.capeDrape, 1.16, 1.24, 1.15, 0, 1.66, -0.14, capeMat, hitMats, true, 0.15, 0, 0);
+    addGeoPart(bodyGroup, sharedGeo.cylinder, 0.34, 0.09, 0.28, 0, 1.68, -0.02, trimMat, hitMats);
+    addGeoPart(bodyGroup, sharedGeo.headSphere, 0.44, 0.32, 0.44, -0.24, 1.66, 0.0, goldBadgeMat, hitMats);
+    addGeoPart(bodyGroup, sharedGeo.headSphere, 0.44, 0.32, 0.44, 0.24, 1.66, 0.0, goldBadgeMat, hitMats);
+    // Tailored Guild Master coat tails + gold sash hem
+    addGeoPart(bodyGroup, sharedGeo.beveledPlate, 0.3, 0.56, 0.045, -0.09, 0.92, -0.08, tunicMat, hitMats);
+    addGeoPart(bodyGroup, sharedGeo.beveledPlate, 0.3, 0.56, 0.045, 0.09, 0.92, -0.08, tunicMat, hitMats);
+    addGeoPart(bodyGroup, sharedGeo.beveledPlate, 0.22, 0.46, 0.035, 0, 0.96, 0.125, capeMat, hitMats);
+    addGeoPart(bodyGroup, sharedGeo.beveledPlate, 0.23, 0.05, 0.04, 0, 0.74, 0.128, goldBadgeMat, hitMats);
+    // Golden Chest Insignia (Guild shield crest + crossed miniature swords + emerald gem)
+    addGeoPart(bodyGroup, sharedGeo.kiteShield, 0.34, 0.34, 0.46, 0, 1.48, 0.135, goldBadgeMat, hitMats);
+    addGeoPart(bodyGroup, sharedGeo.beveledBlade, 0.2, 0.2, 0.2, -0.04, 1.46, 0.148, goldBadgeMat, hitMats, false, 0, 0, -0.58);
+    addGeoPart(bodyGroup, sharedGeo.beveledBlade, 0.2, 0.2, 0.2, 0.04, 1.46, 0.148, goldBadgeMat, hitMats, false, 0, 0, 0.58);
+    addGeoPart(bodyGroup, sharedGeo.questDiamond, 0.16, 0.22, 0.16, 0, 1.49, 0.16, emblemGemMat, hitMats, false);
   }
 
   // Proportional Sculpted Oval RPG Head + Flowing Hair + Role Headgear
@@ -3604,6 +3711,11 @@ export function buildNpcRig(npc: NpcDefinition): ArticulatedActorRig {
   } else if (npc.role === 'mage_master' || npc.role === 'chronicle_sage') {
     addGeoPart(headGroup, sharedGeo.cylinder, 0.54, 0.035, 0.54, 0, 0.26, 0, tunicMat, hitMats);
     addGeoPart(headGroup, sharedGeo.cone, 0.3, 0.4, 0.3, 0, 0.47, -0.02, tunicMat, hitMats, true, -0.1, 0, 0);
+  } else if (npc.role === 'guild_registrar') {
+    // Master-rank Guild Beret + golden circlet band + feathered plume
+    addGeoPart(headGroup, sharedGeo.cylinder, 0.48, 0.055, 0.48, 0, 0.24, 0, trimMat, hitMats);
+    addGeoPart(headGroup, sharedGeo.headSphere, 0.58, 0.34, 0.58, 0, 0.3, -0.01, tunicMat, hitMats);
+    addGeoPart(headGroup, sharedGeo.hairLock, 0.65, 0.9, 0.65, 0.14, 0.36, -0.02, trimMat, hitMats, false, -0.35, 0, -0.45);
   } else if (npc.role === 'villager') {
     const hatKind = hash % 3;
     const hatMat = makeMat(0x5c3c20, { map: leatherPbr.map, bumpMap: leatherPbr.bumpMap, roughness: 0.84 });
@@ -3661,6 +3773,22 @@ export function buildNpcRig(npc: NpcDefinition): ArticulatedActorRig {
     const rodOrbMat = makeMat(orbColor, { emissive: orbColor, emissiveIntensity: 1.35, roughness: 0.2 });
     addGeoPart(leftArm, sharedGeo.twistedStaff, 0.8, 0.9, 0.8, -0.01, -0.12, 0.16, shaftMat, hitMats);
     addGeoPart(leftArm, sharedGeo.questDiamond, 0.48, 0.64, 0.48, -0.01, 0.52, 0.16, rodOrbMat, hitMats, false);
+  } else if (npc.role === 'guild_registrar') {
+    // Ceremonial Guild Master gold-capped scepter + floating overhead Guild/Quests crest icon
+    const guildOrbMat = makeMat(0xfbbf24, { emissive: 0xf59e0b, emissiveIntensity: 1.35, roughness: 0.2 });
+    addGeoPart(leftArm, sharedGeo.cylinder, 0.06, 1.42, 0.06, -0.01, -0.14, 0.14, shaftMat, hitMats);
+    addGeoPart(leftArm, sharedGeo.questDiamond, 0.38, 0.52, 0.38, -0.01, 0.64, 0.14, guildOrbMat, hitMats, false);
+    const guildIconSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: createGuildFloatingIconTexture(),
+        transparent: true,
+        depthWrite: false,
+      })
+    );
+    guildIconSprite.scale.set(0.86, 0.86, 1);
+    guildIconSprite.position.set(0, 3.06, 0);
+    guildIconSprite.userData.isGuildFloatingIcon = true;
+    root.add(guildIconSprite);
   } else if (npc.role === 'armorer') {
     addGeoPart(rightArm, sharedGeo.cylinder, 0.06, 0.46, 0.06, 0, -0.64, 0.18, shaftMat, hitMats, true, Math.PI / 2, 0, 0);
     addGeoPart(rightArm, sharedGeo.cylinder, 0.21, 0.3, 0.21, 0, -0.64, 0.38, steelMat, hitMats, true, 0, 0, Math.PI / 2);
@@ -3738,6 +3866,12 @@ export function buildNpcRig(npc: NpcDefinition): ArticulatedActorRig {
   talkRing.visible = false;
   root.add(talkRing);
 
+  root.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      obj.castShadow = false;
+    }
+  });
+
   const baseEmissives = hitMats.map((m) => m.emissive.clone());
 
   return {
@@ -3812,90 +3946,113 @@ export function buildBuildingMesh(b: WorldBuilding): THREE.Group {
   const cz = (b.ty + b.h / 2) * SIM_TILE_WORLD_UNITS;
   group.position.set(cx, 0, cz);
 
-  const stonePbr = getTerrainPbrTextures('wall');
-  const stoneMat = makeMat(0x9aa3b2, {
-    map: stonePbr.map,
-    bumpMap: stonePbr.bumpMap,
-    roughnessMap: stonePbr.roughnessMap,
-    bumpScale: 0.055,
-    roughness: 0.84,
-    metalness: 0.12,
+  const stoneMat = getCachedMaterial('bld_stone', () => {
+    const stonePbr = getTerrainPbrTextures('wall');
+    return makeMat(0x9aa3b2, {
+      map: stonePbr.map,
+      bumpMap: stonePbr.bumpMap,
+      roughnessMap: stonePbr.roughnessMap,
+      bumpScale: 0.055,
+      roughness: 0.84,
+      metalness: 0.12,
+    });
   });
-  const floorPbr = getTerrainPbrTextures('bridge');
-  const floorMat = makeMat(0xb88b62, {
-    map: floorPbr.map,
-    bumpMap: floorPbr.bumpMap,
-    roughnessMap: floorPbr.roughnessMap,
-    bumpScale: 0.035,
-    roughness: 0.8,
+  const floorMat = getCachedMaterial('bld_floor', () => {
+    const floorPbr = getTerrainPbrTextures('bridge');
+    return makeMat(0xb88b62, {
+      map: floorPbr.map,
+      bumpMap: floorPbr.bumpMap,
+      roughnessMap: floorPbr.roughnessMap,
+      bumpScale: 0.035,
+      roughness: 0.8,
+    });
   });
-  const wallPbr = getBuildingWallPbr(b.wallColor);
-  const wallMat = makeMat(0xffffff, {
-    map: wallPbr.map,
-    bumpMap: wallPbr.bumpMap,
-    roughnessMap: wallPbr.roughnessMap,
-    bumpScale: 0.045,
-    roughness: 0.84,
-    metalness: 0.05,
+  const wallMat = getCachedMaterial(`bld_wall_${b.wallColor}`, () => {
+    const wallPbr = getBuildingWallPbr(b.wallColor);
+    return makeMat(0xffffff, {
+      map: wallPbr.map,
+      bumpMap: wallPbr.bumpMap,
+      roughnessMap: wallPbr.roughnessMap,
+      bumpScale: 0.045,
+      roughness: 0.84,
+      metalness: 0.05,
+    });
   });
-  const roofPbr = getRoofShinglePbr(b.roofColor, b.roofTrim);
-  const roofMat = makeMat(0xffffff, {
-    map: roofPbr.map,
-    bumpMap: roofPbr.bumpMap,
-    roughnessMap: roofPbr.roughnessMap,
-    bumpScale: 0.06,
-    roughness: 0.72,
-    metalness: 0.15,
+  const roofMat = getCachedMaterial(`bld_roof_${b.roofColor}_${b.roofTrim}`, () => {
+    const roofPbr = getRoofShinglePbr(b.roofColor, b.roofTrim);
+    return makeMat(0xffffff, {
+      map: roofPbr.map,
+      bumpMap: roofPbr.bumpMap,
+      roughnessMap: roofPbr.roughnessMap,
+      bumpScale: 0.06,
+      roughness: 0.72,
+      metalness: 0.15,
+    });
   });
-  const woodPbr = getHeroSurfacePbr('wood');
-  const brassPbr = getHeroSurfacePbr('brass');
-  const platePbr = getHeroSurfacePbr('plate');
-  const trimMat = makeMat(0x4a3525, {
-    map: platePbr.map,
-    bumpMap: platePbr.bumpMap,
-    roughness: 0.56,
-    metalness: 0.45,
+  const trimMat = getCachedMaterial('bld_trim', () => {
+    const platePbr = getHeroSurfacePbr('plate');
+    return makeMat(0x4a3525, {
+      map: platePbr.map,
+      bumpMap: platePbr.bumpMap,
+      roughness: 0.56,
+      metalness: 0.45,
+    });
   });
-  const woodMat = makeMat(0x7c4d2b, {
-    map: woodPbr.map,
-    bumpMap: woodPbr.bumpMap,
-    roughness: 0.82,
+  const woodMat = getCachedMaterial('bld_wood', () => {
+    const woodPbr = getHeroSurfacePbr('wood');
+    return makeMat(0x7c4d2b, {
+      map: woodPbr.map,
+      bumpMap: woodPbr.bumpMap,
+      roughness: 0.82,
+    });
   });
-  const darkWoodMat = makeMat(0x4a2e1a, {
-    map: woodPbr.map,
-    bumpMap: woodPbr.bumpMap,
-    roughness: 0.84,
+  const darkWoodMat = getCachedMaterial('bld_darkWood', () => {
+    const woodPbr = getHeroSurfacePbr('wood');
+    return makeMat(0x4a2e1a, {
+      map: woodPbr.map,
+      bumpMap: woodPbr.bumpMap,
+      roughness: 0.84,
+    });
   });
-  const brassMat = makeMat(0xf59e0b, {
-    map: brassPbr.map,
-    bumpMap: brassPbr.bumpMap,
-    roughnessMap: brassPbr.roughnessMap,
-    roughness: 0.24,
-    metalness: 0.9,
+  const brassMat = getCachedMaterial('bld_brass', () => {
+    const brassPbr = getHeroSurfacePbr('brass');
+    return makeMat(0xf59e0b, {
+      map: brassPbr.map,
+      bumpMap: brassPbr.bumpMap,
+      roughnessMap: brassPbr.roughnessMap,
+      roughness: 0.24,
+      metalness: 0.9,
+    });
   });
-  const brickMat = makeMat(0x7c4334, {
-    map: stonePbr.map,
-    roughness: 0.86,
-    bumpMap: stonePbr.bumpMap,
-    bumpScale: 0.045,
+  const brickMat = getCachedMaterial('bld_brick', () => {
+    const stonePbr = getTerrainPbrTextures('wall');
+    return makeMat(0x7c4334, {
+      map: stonePbr.map,
+      roughness: 0.86,
+      bumpMap: stonePbr.bumpMap,
+      bumpScale: 0.045,
+    });
   });
-  const winTex = getPixelWindowTexture();
-  const winMat = makeMat(0xffffff, {
-    map: winTex,
-    emissive: 0xf59e0b,
-    emissiveIntensity: 0.92,
-    roughness: 0.18,
-    metalness: 0.12,
-  });
-  const lanternGlowMat = makeMat(0xfef08a, {
-    emissive: 0xfbbf24,
-    emissiveIntensity: 2.25,
-    roughness: 0.14,
-  });
+  const winMat = getCachedMaterial('bld_win', () =>
+    makeMat(0xffffff, {
+      map: getPixelWindowTexture(),
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.92,
+      roughness: 0.18,
+      metalness: 0.12,
+    })
+  );
+  const lanternGlowMat = getCachedMaterial('bld_lanternGlow', () =>
+    makeMat(0xfef08a, {
+      emissive: 0xfbbf24,
+      emissiveIntensity: 2.25,
+      roughness: 0.14,
+    })
+  );
 
-  // Walkable stone threshold + warm timber interior floor
-  addPart(group, w + 0.15, 0.06, d + 0.15, 0, 0.02, 0, stoneMat);
-  addPart(group, w - 1.6, 0.06, d - 1.6, 0, 0.04, 0, floorMat);
+  // Walkable stone threshold + warm timber interior floor (no shadow cast)
+  addPart(group, w + 0.15, 0.06, d + 0.15, 0, 0.02, 0, stoneMat, undefined, false);
+  addPart(group, w - 1.6, 0.06, d - 1.6, 0, 0.04, 0, floorMat, undefined, false);
 
   // Hollow perimeter walls so players can physically walk inside & meet NPCs
   const wallH = 3.55;
@@ -3927,61 +4084,123 @@ export function buildBuildingMesh(b: WorldBuilding): THREE.Group {
   addPart(group, leftSegW, wallH, wallT, wallMinX + leftSegW / 2, wallY, frontZ, wallMat);
   addPart(group, rightSegW, wallH, wallT, wallMaxX - rightSegW / 2, wallY, frontZ, wallMat);
   // Lintel header above doorway
-  addPart(group, doorGap + 0.4, 0.68, wallT + 0.08, doorOffsetX, wallH - 0.28, frontZ, darkWoodMat);
+  addPart(group, doorGap + 0.4, 0.68, wallT + 0.08, doorOffsetX, wallH - 0.28, frontZ, darkWoodMat, undefined, false);
 
   // Corner stone pilasters
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
-      addPart(group, 0.96, wallH + 0.08, 0.96, sx * halfX, wallY, sz * halfZ, stoneMat);
+      addPart(group, 0.96, wallH + 0.08, 0.96, sx * halfX, wallY, sz * halfZ, stoneMat, undefined, false);
     }
   }
 
   // Interior Ceiling Planks + Exposed Timber Beams + Overhanging Eave Fascia (above y = 3.62)
-  addPart(group, w - 0.4, 0.14, d - 0.4, 0, 3.68, 0, darkWoodMat);
+  addPart(group, w - 0.4, 0.14, d - 0.4, 0, 3.68, 0, darkWoodMat, undefined, false);
   for (const bx of [-w * 0.28, 0, w * 0.28]) {
-    addPart(group, 0.34, 0.24, d - 1.2, bx, 3.52, 0, woodMat);
+    addPart(group, 0.34, 0.24, d - 1.2, bx, 3.52, 0, woodMat, undefined, false);
   }
-  addPart(group, w + 0.78, 0.22, d + 0.78, 0, 3.82, 0, darkWoodMat);
-  addPart(group, w + 0.48, 0.14, d + 0.48, 0, 3.96, 0, trimMat);
+  addPart(group, w + 0.78, 0.22, d + 0.78, 0, 3.82, 0, darkWoodMat, undefined, false);
+  addPart(group, w + 0.48, 0.14, d + 0.48, 0, 3.96, 0, trimMat, undefined, false);
 
-  // Sloped 4-sided hipped roof + ridge finial beam
-  const roofMax = Math.max(w, d);
-  const roofPyramid = new THREE.Mesh(sharedGeo.roofPyramid4, roofMat);
-  roofPyramid.rotation.y = Math.PI / 4;
-  roofPyramid.scale.set(w * 1.04, 2.05, d * 1.04);
-  roofPyramid.position.set(0, 4.98, 0);
-  roofPyramid.castShadow = true;
-  roofPyramid.receiveShadow = true;
-  group.add(roofPyramid);
-  addPart(group, Math.max(0.55, roofMax * 0.18), 0.18, 0.28, 0, 6.02, 0, brassMat);
+  if (b.kind === 'guild_hall') {
+    // Distinctive Adventurers Guild Hall: Techo a Dos Aguas (Pitched Gable Roof in Blue/Red Shingles),
+    // Timber & Stone Columns, Crossed Swords + Shield Entrance Emblem, Lanterns, Exterior Notice Board & Reception Counter
+    const roofPeakH = 3.25;
+    const roofBaseY = 3.96;
+    const halfSpanX = w * 0.54;
+    const slopeLen = Math.hypot(halfSpanX, roofPeakH);
+    const slopeAngle = Math.atan2(roofPeakH, halfSpanX);
+    const roofDepth = d + 1.55;
 
-  // Brick chimney stack + stone cap
-  addPart(group, 0.72, 2.3, 0.72, w * 0.28, 4.88, -doorZSign * d * 0.18, brickMat);
-  addPart(group, 0.88, 0.16, 0.88, w * 0.28, 6.06, -doorZSign * d * 0.18, stoneMat);
+    // Triangular front/back pediment gable walls under pitched roof
+    addGeoPart(group, sharedGeo.gablePediment, w + 0.18, roofPeakH - 0.08, d - 0.18, 0, roofBaseY, 0, wallMat);
+    // Left & right pitched shingle roof planes meeting seamlessly at the ridge
+    const leftSlope = addPart(
+      group,
+      slopeLen,
+      0.24,
+      roofDepth,
+      -halfSpanX * 0.5,
+      roofBaseY + roofPeakH * 0.5,
+      0,
+      roofMat
+    );
+    leftSlope.rotation.z = slopeAngle;
+    const rightSlope = addPart(
+      group,
+      slopeLen,
+      0.24,
+      roofDepth,
+      halfSpanX * 0.5,
+      roofBaseY + roofPeakH * 0.5,
+      0,
+      roofMat
+    );
+    rightSlope.rotation.z = -slopeAngle;
 
-  // Entrance Porch Arch, Stone Step & Hanging Lantern (OPEN WALKABLE DOORWAY)
+    // Central Ridge Beam & Brass Finials
+    addPart(group, 0.42, 0.34, roofDepth + 0.35, 0, roofBaseY + roofPeakH + 0.06, 0, darkWoodMat, undefined, false);
+    addPart(group, 0.3, 0.18, roofDepth + 0.45, 0, roofBaseY + roofPeakH + 0.26, 0, brassMat, undefined, false);
+    for (const fz of [-roofDepth * 0.48, roofDepth * 0.48]) {
+      addGeoPart(group, sharedGeo.cone, 0.28, 0.72, 0.28, 0, roofBaseY + roofPeakH + 0.52, fz, brassMat, undefined, false);
+    }
+
+    // Timber gable bargeboards on front & back pediments
+    for (const gz of [d * 0.5 + 0.08, -d * 0.5 - 0.08]) {
+      const bLeft = addPart(group, slopeLen + 0.25, 0.28, 0.26, -halfSpanX * 0.5, roofBaseY + roofPeakH * 0.5, gz, darkWoodMat, undefined, false);
+      bLeft.rotation.z = slopeAngle;
+      const bRight = addPart(group, slopeLen + 0.25, 0.28, 0.26, halfSpanX * 0.5, roofBaseY + roofPeakH * 0.5, gz, darkWoodMat, undefined, false);
+      bRight.rotation.z = -slopeAngle;
+    }
+
+    // Stone & Timber Facade Columns flanking the front gallery
+    for (const colX of [-w * 0.42, -w * 0.22, w * 0.22, w * 0.42]) {
+      const colZ = frontZ + doorZSign * (wallT * 0.5 + 0.55);
+      addPart(group, 0.86, 0.58, 0.86, colX, 0.3, colZ, stoneMat, undefined, false);
+      addGeoPart(group, sharedGeo.cylinder, 0.46, 3.25, 0.46, colX, 2.22, colZ, darkWoodMat, undefined, false);
+      addGeoPart(group, sharedGeo.cylinder, 0.56, 0.16, 0.56, colX, 3.75, colZ, stoneMat, undefined, false);
+    }
+  } else {
+    // Standard hipped 4-sided roof + brick chimney for Inn, Market, Blacksmith & Sanctum
+    const roofMax = Math.max(w, d);
+    const roofPyramid = new THREE.Mesh(sharedGeo.roofPyramid4, roofMat);
+    roofPyramid.rotation.y = Math.PI / 4;
+    roofPyramid.scale.set(w * 1.04, 2.05, d * 1.04);
+    roofPyramid.position.set(0, 4.98, 0);
+    roofPyramid.castShadow = true;
+    roofPyramid.receiveShadow = true;
+    group.add(roofPyramid);
+    addPart(group, Math.max(0.55, roofMax * 0.18), 0.18, 0.28, 0, 6.02, 0, brassMat, undefined, false);
+
+    // Brick chimney stack + stone cap
+    addPart(group, 0.72, 2.3, 0.72, w * 0.28, 4.88, -doorZSign * d * 0.18, brickMat);
+    addPart(group, 0.88, 0.16, 0.88, w * 0.28, 6.06, -doorZSign * d * 0.18, stoneMat, undefined, false);
+  }
+
+  // Entrance Porch Arch, Stone Step & Hanging Lanterns (OPEN WALKABLE DOORWAY)
   const outZ = frontZ + doorZSign * (wallT / 2);
-  addPart(group, doorGap + 0.3, 0.12, 0.9, doorOffsetX, 0.05, outZ + doorZSign * 0.45, stoneMat);
-  addPart(group, 0.44, 3.05, 0.44, doorOffsetX - doorGap / 2 + 0.15, 1.52, outZ + doorZSign * 0.15, darkWoodMat);
-  addPart(group, 0.44, 3.05, 0.44, doorOffsetX + doorGap / 2 - 0.15, 1.52, outZ + doorZSign * 0.15, darkWoodMat);
-  // Porch awning canopy + posts + warm hanging lantern
-  addPart(group, doorGap + 0.6, 0.16, 1.4, doorOffsetX, 3.12, outZ + doorZSign * 0.68, darkWoodMat);
-  addGeoPart(group, sharedGeo.cylinder, 0.14, 2.95, 0.14, doorOffsetX - doorGap / 2 + 0.22, 1.5, outZ + doorZSign * 1.2, darkWoodMat);
-  addGeoPart(group, sharedGeo.cylinder, 0.14, 2.95, 0.14, doorOffsetX + doorGap / 2 - 0.22, 1.5, outZ + doorZSign * 1.2, darkWoodMat);
-  addPart(group, 0.28, 0.34, 0.28, doorOffsetX, 2.72, outZ + doorZSign * 0.85, lanternGlowMat, undefined, false);
+  addPart(group, doorGap + 0.3, 0.12, 0.9, doorOffsetX, 0.05, outZ + doorZSign * 0.45, stoneMat, undefined, false);
+  addPart(group, 0.44, 3.05, 0.44, doorOffsetX - doorGap / 2 + 0.15, 1.52, outZ + doorZSign * 0.15, darkWoodMat, undefined, false);
+  addPart(group, 0.44, 3.05, 0.44, doorOffsetX + doorGap / 2 - 0.15, 1.52, outZ + doorZSign * 0.15, darkWoodMat, undefined, false);
+  // Porch awning canopy + posts + warm hanging lantern(s)
+  addPart(group, doorGap + 0.8, 0.18, 1.55, doorOffsetX, 3.16, outZ + doorZSign * 0.72, darkWoodMat, undefined, false);
+  addPart(group, 0.64, 0.42, 0.64, doorOffsetX - doorGap / 2 + 0.22, 0.22, outZ + doorZSign * 1.25, stoneMat, undefined, false);
+  addPart(group, 0.64, 0.42, 0.64, doorOffsetX + doorGap / 2 - 0.22, 0.22, outZ + doorZSign * 1.25, stoneMat, undefined, false);
+  addGeoPart(group, sharedGeo.cylinder, 0.18, 2.75, 0.18, doorOffsetX - doorGap / 2 + 0.22, 1.72, outZ + doorZSign * 1.25, darkWoodMat, undefined, false);
+  addGeoPart(group, sharedGeo.cylinder, 0.18, 2.75, 0.18, doorOffsetX + doorGap / 2 - 0.22, 1.72, outZ + doorZSign * 1.25, darkWoodMat, undefined, false);
+  addPart(group, 0.28, 0.34, 0.28, doorOffsetX, 2.74, outZ + doorZSign * 0.92, lanternGlowMat, undefined, false);
   // Interior welcome chandelier lantern hanging high from center beam
   addPart(group, 0.34, 0.38, 0.34, 0, 3.15, 0, lanternGlowMat, undefined, false);
 
-  // Exterior Windows on Side & Front Flanks
+  // Exterior Windows on Side & Front Flanks (no shadow cast for trim)
   const addWindow = (wx: number, wy: number, wz: number, rotY = 0) => {
     const wg = new THREE.Group();
     wg.position.set(wx, wy, wz);
     wg.rotation.y = rotY;
-    addPart(wg, 1.22, 1.12, 0.12, 0, 0, 0, darkWoodMat);
+    addPart(wg, 1.22, 1.12, 0.12, 0, 0, 0, darkWoodMat, undefined, false);
     addPart(wg, 1.0, 0.92, 0.14, 0, 0, 0.01, winMat, undefined, false);
-    addPart(wg, 1.32, 0.12, 0.24, 0, -0.56, 0.06, stoneMat);
-    addPart(wg, 0.24, 0.96, 0.1, -0.68, 0, 0.02, woodMat);
-    addPart(wg, 0.24, 0.96, 0.1, 0.68, 0, 0.02, woodMat);
+    addPart(wg, 1.32, 0.12, 0.24, 0, -0.56, 0.06, stoneMat, undefined, false);
+    addPart(wg, 0.24, 0.96, 0.1, -0.68, 0, 0.02, woodMat, undefined, false);
+    addPart(wg, 0.24, 0.96, 0.1, 0.68, 0, 0.02, woodMat, undefined, false);
     group.add(wg);
   };
   addWindow(-w * 0.32, 2.1, outZ + doorZSign * 0.02, isSouthDoor ? 0 : Math.PI);
@@ -3989,65 +4208,135 @@ export function buildBuildingMesh(b: WorldBuilding): THREE.Group {
   addWindow(-halfX - wallT / 2 - 0.02, 2.1, 0, -Math.PI / 2);
   addWindow(halfX + wallT / 2 + 0.02, 2.1, 0, Math.PI / 2);
 
-  // Themed Interior Furniture against back & side walls (keeps doorway walkway clear)
+  // Themed Interior & Exterior Furniture/Props (keeps doorway walkway clear; no shadow cast inside roofed interior)
   const backWallInZ = backZ + doorZSign * (wallT / 2 + 1.1);
   if (b.kind === 'inn') {
     // Stone hearth fireplace + glowing fire + tavern counter + oak kegs
-    addPart(group, 2.8, 2.2, 1.0, -5.5, 1.1, backWallInZ, stoneMat);
+    addPart(group, 2.8, 2.2, 1.0, -5.5, 1.1, backWallInZ, stoneMat, undefined, false);
     addPart(group, 1.4, 0.7, 0.4, -5.5, 0.45, backWallInZ + doorZSign * 0.4, lanternGlowMat, undefined, false);
-    addPart(group, 5.2, 1.02, 1.05, 3.8, 0.52, backWallInZ + doorZSign * 0.3, woodMat);
-    addPart(group, 5.4, 0.12, 1.2, 3.8, 1.06, backWallInZ + doorZSign * 0.3, darkWoodMat);
-    addGeoPart(group, sharedGeo.cylinder, 0.72, 0.95, 0.72, -7.8, 0.52, backWallInZ + doorZSign * 0.4, woodMat);
-    addGeoPart(group, sharedGeo.cylinder, 0.72, 0.95, 0.72, 7.6, 0.52, backWallInZ + doorZSign * 0.4, woodMat);
+    addPart(group, 5.2, 1.02, 1.05, 3.8, 0.52, backWallInZ + doorZSign * 0.3, woodMat, undefined, false);
+    addPart(group, 5.4, 0.12, 1.2, 3.8, 1.06, backWallInZ + doorZSign * 0.3, darkWoodMat, undefined, false);
+    addGeoPart(group, sharedGeo.cylinder, 0.72, 0.95, 0.72, -7.8, 0.52, backWallInZ + doorZSign * 0.4, woodMat, undefined, false);
+    addGeoPart(group, sharedGeo.cylinder, 0.72, 0.95, 0.72, 7.6, 0.52, backWallInZ + doorZSign * 0.4, woodMat, undefined, false);
   } else if (b.kind === 'market') {
     // Merchant counter, bullion chest & stacked supply shelves
-    addPart(group, 6.2, 1.02, 1.1, 0, 0.52, backWallInZ + doorZSign * 0.25, woodMat);
-    addPart(group, 6.4, 0.14, 1.25, 0, 1.06, backWallInZ + doorZSign * 0.25, darkWoodMat);
-    addPart(group, 0.7, 0.45, 0.5, -1.6, 1.32, backWallInZ + doorZSign * 0.25, brassMat);
+    addPart(group, 6.2, 1.02, 1.1, 0, 0.52, backWallInZ + doorZSign * 0.25, woodMat, undefined, false);
+    addPart(group, 6.4, 0.14, 1.25, 0, 1.06, backWallInZ + doorZSign * 0.25, darkWoodMat, undefined, false);
+    addPart(group, 0.7, 0.45, 0.5, -1.6, 1.32, backWallInZ + doorZSign * 0.25, brassMat, undefined, false);
     addPart(group, 0.6, 0.4, 0.45, 1.7, 1.3, backWallInZ + doorZSign * 0.25, lanternGlowMat, undefined, false);
-    addPart(group, 1.1, 2.1, 3.4, -halfX + wallT + 0.65, 1.05, 0, darkWoodMat);
+    addPart(group, 1.1, 2.1, 3.4, -halfX + wallT + 0.65, 1.05, 0, darkWoodMat, undefined, false);
   } else if (b.kind === 'guild') {
-    // Armorer forge anvil, glowing hearth & weapon racks
-    addPart(group, 2.2, 1.8, 1.1, -6.2, 0.9, backWallInZ, stoneMat);
-    addPart(group, 1.1, 0.55, 0.45, -6.2, 0.65, backWallInZ + doorZSign * 0.4, lanternGlowMat, undefined, false);
-    addPart(group, 1.15, 0.65, 0.65, -3.5, 0.36, backWallInZ + doorZSign * 1.1, trimMat);
-    addPart(group, 5.2, 2.2, 0.6, 4.5, 1.1, backWallInZ, darkWoodMat);
-    addPart(group, 4.4, 0.14, 0.2, 4.5, 1.5, backWallInZ + doorZSign * 0.35, brassMat);
+    // Blacksmith (Herrería) forge hearth, glowing embers, interior anvil & exterior forging sign + anvil display
+    addPart(group, 2.4, 2.0, 1.15, -6.2, 1.0, backWallInZ, stoneMat, undefined, false);
+    addPart(group, 1.2, 0.6, 0.45, -6.2, 0.65, backWallInZ + doorZSign * 0.4, lanternGlowMat, undefined, false);
+    addPart(group, 1.2, 0.7, 0.7, -3.5, 0.36, backWallInZ + doorZSign * 1.1, trimMat, undefined, false);
+    addPart(group, 5.2, 2.2, 0.6, 4.5, 1.1, backWallInZ, darkWoodMat, undefined, false);
+    addPart(group, 4.4, 0.14, 0.2, 4.5, 1.5, backWallInZ + doorZSign * 0.35, brassMat, undefined, false);
+    // Exterior Blacksmith Anvil & Hammer Sign by the porch
+    const extAnvilX = doorOffsetX + 4.4;
+    const extAnvilZ = outZ + doorZSign * 0.95;
+    addGeoPart(group, sharedGeo.cylinder, 0.58, 0.5, 0.58, extAnvilX, 0.25, extAnvilZ, darkWoodMat, undefined, false);
+    addGeoPart(group, sharedGeo.beveledPlate, 0.66, 0.28, 0.36, extAnvilX, 0.64, extAnvilZ, trimMat, undefined, false);
+    addGeoPart(group, sharedGeo.beveledHammerHead, 0.55, 0.55, 0.55, doorOffsetX, 3.56, outZ + doorZSign * 0.35, brassMat, undefined, false);
   } else if (b.kind === 'guild_hall') {
-    // Adventurer's Guild Reception Desk, Emerald Banner Trim & Quest Notice Board
-    const emeraldBannerMat = makeMat(0x059669, { roughness: 0.65 });
-    const parchmentMat = makeMat(0xfef3c7, { roughness: 0.75 });
-    addPart(group, 5.6, 1.05, 1.05, -1.6, 0.52, backWallInZ + doorZSign * 0.35, woodMat);
-    addPart(group, 5.8, 0.14, 1.2, -1.6, 1.08, backWallInZ + doorZSign * 0.35, darkWoodMat);
-    addPart(group, 0.52, 0.34, 0.42, -2.2, 1.3, backWallInZ + doorZSign * 0.35, parchmentMat);
-    addPart(group, 0.34, 0.38, 0.34, 0.4, 1.32, backWallInZ + doorZSign * 0.35, lanternGlowMat, undefined, false);
-    // Quest board on back wall
-    addPart(group, 4.4, 2.0, 0.18, 3.8, 1.9, backZ + doorZSign * (wallT / 2 + 0.14), darkWoodMat);
-    addPart(group, 3.9, 1.6, 0.2, 3.8, 1.9, backZ + doorZSign * (wallT / 2 + 0.16), emeraldBannerMat);
-    for (let px = -1.2; px <= 1.2; px += 0.8) {
-      addPart(group, 0.55, 0.68, 0.22, 3.8 + px, 1.95, backZ + doorZSign * (wallT / 2 + 0.19), parchmentMat);
+    const steelMat = getCachedMaterial('bld_guild_steel', () => {
+      const platePbr = getHeroSurfacePbr('plate');
+      return makeMat(0xe2e8f0, {
+        map: platePbr.map,
+        roughness: 0.2,
+        metalness: 0.92,
+      });
+    });
+    const guildBannerMat = getCachedMaterial(`bld_guild_banner_${b.roofColor}`, () =>
+      makeMat(0xffffff, {
+        map: getGuildEmblemTexture(b.roofColor),
+        roughness: 0.55,
+        side: THREE.DoubleSide,
+      })
+    );
+    const parchmentMat = getCachedMaterial('bld_guild_parchment', () =>
+      makeMat(0xfef3c7, { roughness: 0.75 })
+    );
+    const emeraldBoardMat = getCachedMaterial('bld_guild_board', () =>
+      makeMat(0x065f46, { roughness: 0.65 })
+    );
+    const waxSealMat = getCachedMaterial('bld_guild_wax', () =>
+      makeMat(0xdc2626, { roughness: 0.4 })
+    );
+
+    // 1. Crossed-Swords & Shield 3D Crest mounted prominently above entrance gable
+    const crestZ = outZ + doorZSign * 0.42;
+    const crestY = 4.95;
+    addGeoPart(group, sharedGeo.beveledBlade, 0.92, 0.92, 0.92, doorOffsetX - 0.32, crestY - 0.2, crestZ, steelMat, undefined, false, 0, 0, -0.68);
+    addGeoPart(group, sharedGeo.beveledBlade, 0.92, 0.92, 0.92, doorOffsetX + 0.32, crestY - 0.2, crestZ, steelMat, undefined, false, 0, 0, 0.68);
+    addGeoPart(group, sharedGeo.kiteShield, 2.2, 2.2, 2.2, doorOffsetX, crestY + 0.05, crestZ + doorZSign * 0.14, brassMat, undefined, false);
+
+    // 2. Hanging Heraldic Entrance Banners + Twin Illuminated Column Lanterns
+    for (const bx of [doorOffsetX - doorGap * 0.5 - 1.15, doorOffsetX + doorGap * 0.5 + 1.15]) {
+      const bz = outZ + doorZSign * 0.34;
+      addPart(group, 1.35, 0.12, 0.18, bx, 3.32, bz, brassMat, undefined, false);
+      addPart(group, 1.18, 1.95, 0.06, bx, 2.28, bz, guildBannerMat, undefined, false);
+      // Warm hanging lantern on portico flank
+      addPart(group, 0.12, 0.12, 0.72, bx, 2.95, outZ + doorZSign * 1.18, darkWoodMat, undefined, false);
+      addPart(group, 0.3, 0.38, 0.3, bx, 2.66, outZ + doorZSign * 1.48, lanternGlowMat, undefined, false);
     }
+
+    // 3. Exterior Quest Notice Board (left front terrace beside doorway, clear of walkway)
+    const boardX = doorOffsetX - 5.1;
+    const boardZ = outZ + doorZSign * 1.05;
+    addPart(group, 0.22, 2.45, 0.22, boardX - 1.55, 1.22, boardZ, darkWoodMat, undefined, false);
+    addPart(group, 0.22, 2.45, 0.22, boardX + 1.55, 1.22, boardZ, darkWoodMat, undefined, false);
+    addPart(group, 3.6, 0.22, 0.95, boardX, 2.52, boardZ, roofMat, undefined, false);
+    addPart(group, 3.1, 1.55, 0.16, boardX, 1.58, boardZ, darkWoodMat, undefined, false);
+    addPart(group, 2.8, 1.3, 0.18, boardX, 1.58, boardZ, emeraldBoardMat, undefined, false);
+    for (let row = 0; row < 2; row++) {
+      for (let col = -1; col <= 1; col++) {
+        const px = boardX + col * 0.86;
+        const py = 1.84 - row * 0.54;
+        addPart(group, 0.58, 0.44, 0.22, px, py, boardZ + doorZSign * 0.02, parchmentMat, undefined, false);
+        addPart(group, 0.11, 0.11, 0.24, px, py + 0.14, boardZ + doorZSign * 0.03, waxSealMat, undefined, false);
+      }
+    }
+    addPart(group, 0.26, 0.32, 0.26, boardX + 1.45, 2.26, boardZ + doorZSign * 0.26, lanternGlowMat, undefined, false);
+
+    // 4. Grand Interior Reception Counter + Registry Ledger + Wall Quest Board
+    const deskZ = backWallInZ + doorZSign * 1.8;
+    addPart(group, 7.6, 1.08, 1.15, 0, 0.54, deskZ, woodMat, undefined, false);
+    addPart(group, 7.9, 0.16, 1.35, 0, 1.12, deskZ, darkWoodMat, undefined, false);
+    addPart(group, 7.7, 0.1, 0.16, 0, 0.96, deskZ + doorZSign * 0.62, brassMat, undefined, false);
+    addPart(group, 0.62, 0.36, 0.48, -1.6, 1.34, deskZ, parchmentMat, undefined, false);
+    addPart(group, 0.52, 0.34, 0.42, 1.5, 1.32, deskZ, parchmentMat, undefined, false);
+    addPart(group, 0.34, 0.38, 0.34, 0, 1.38, deskZ, lanternGlowMat, undefined, false);
+    // Large Guild Crest Banner & Quest Board on interior back wall
+    addPart(group, 4.8, 2.1, 0.18, 2.2, 1.95, backZ + doorZSign * (wallT / 2 + 0.14), darkWoodMat, undefined, false);
+    addPart(group, 4.3, 1.7, 0.2, 2.2, 1.95, backZ + doorZSign * (wallT / 2 + 0.16), emeraldBoardMat, undefined, false);
+    for (let px = -1.4; px <= 1.4; px += 0.7) {
+      addPart(group, 0.52, 0.64, 0.22, 2.2 + px, 1.98, backZ + doorZSign * (wallT / 2 + 0.19), parchmentMat, undefined, false);
+    }
+    addPart(group, 1.8, 2.6, 0.08, -4.4, 1.95, backZ + doorZSign * (wallT / 2 + 0.16), guildBannerMat, undefined, false);
   } else {
     // Sanctum arcane bookshelves & illuminated altar table
-    const arcaneMat = makeMat(0x38bdf8, { emissive: 0x0284c7, emissiveIntensity: 1.5, roughness: 0.15 });
-    addPart(group, 5.6, 2.5, 0.7, -5.0, 1.25, backWallInZ, darkWoodMat);
-    addPart(group, 5.6, 2.5, 0.7, 5.0, 1.25, backWallInZ, darkWoodMat);
-    addPart(group, 2.6, 1.05, 1.1, 0, 0.54, backWallInZ + doorZSign * 0.2, stoneMat);
+    const arcaneMat = getCachedMaterial('bld_sanctum_arcane', () =>
+      makeMat(0x38bdf8, { emissive: 0x0284c7, emissiveIntensity: 1.5, roughness: 0.15 })
+    );
+    addPart(group, 5.6, 2.5, 0.7, -5.0, 1.25, backWallInZ, darkWoodMat, undefined, false);
+    addPart(group, 5.6, 2.5, 0.7, 5.0, 1.25, backWallInZ, darkWoodMat, undefined, false);
+    addPart(group, 2.6, 1.05, 1.1, 0, 0.54, backWallInZ + doorZSign * 0.2, stoneMat, undefined, false);
     addGeoPart(group, sharedGeo.questDiamond, 0.45, 0.65, 0.45, 0, 1.48, backWallInZ + doorZSign * 0.2, arcaneMat, undefined, false);
   }
 
   const { texture, aspect } = createTextBadgeTexture(
     b.name,
-    '#fde68a',
-    'rgba(10,14,20,0.9)',
-    '#f59e0b',
+    b.kind === 'guild_hall' ? '#fef08a' : '#fde68a',
+    b.kind === 'guild_hall' ? 'rgba(6,78,59,0.92)' : 'rgba(10,14,20,0.9)',
+    b.kind === 'guild_hall' ? '#fbbf24' : '#f59e0b',
     18
   );
   const signSprite = new THREE.Sprite(
     new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })
   );
   signSprite.scale.set(1.18 * aspect, 1.18, 1);
-  signSprite.position.set(0, 6.45, 0);
+  signSprite.position.set(0, b.kind === 'guild_hall' ? 7.65 : 6.45, 0);
   group.add(signSprite);
 
   return group;
@@ -4057,33 +4346,42 @@ export function buildWaystoneMesh(tx: number, ty: number, name: string): THREE.G
   const g = new THREE.Group();
   g.position.set((tx + 0.5) * SIM_TILE_WORLD_UNITS, 0, (ty + 0.5) * SIM_TILE_WORLD_UNITS);
 
-  const stonePbr = getTerrainPbrTextures('ruin');
-  const plinthMat = makeMat(0x7c8ea0, {
-    map: stonePbr.map,
-    bumpMap: stonePbr.bumpMap,
-    roughnessMap: stonePbr.roughnessMap,
-    roughness: 0.78,
+  const plinthMat = getCachedMaterial('ws_plinth', () => {
+    const stonePbr = getTerrainPbrTextures('ruin');
+    return makeMat(0x7c8ea0, {
+      map: stonePbr.map,
+      bumpMap: stonePbr.bumpMap,
+      roughnessMap: stonePbr.roughnessMap,
+      roughness: 0.78,
+    });
   });
-  const brassPbr = getHeroSurfacePbr('brass');
-  const obeliskMat = makeMat(0x2c3c4f, {
-    map: stonePbr.map,
-    bumpMap: stonePbr.bumpMap,
-    roughnessMap: stonePbr.roughnessMap,
-    roughness: 0.38,
-    metalness: 0.54,
+  const obeliskMat = getCachedMaterial('ws_obelisk', () => {
+    const stonePbr = getTerrainPbrTextures('ruin');
+    return makeMat(0x2c3c4f, {
+      map: stonePbr.map,
+      bumpMap: stonePbr.bumpMap,
+      roughnessMap: stonePbr.roughnessMap,
+      roughness: 0.38,
+      metalness: 0.54,
+    });
   });
-  const brassMat = makeMat(0xf59e0b, {
-    map: brassPbr.map,
-    bumpMap: brassPbr.bumpMap,
-    roughnessMap: brassPbr.roughnessMap,
-    roughness: 0.24,
-    metalness: 0.9,
+  const brassMat = getCachedMaterial('bld_brass', () => {
+    const brassPbr = getHeroSurfacePbr('brass');
+    return makeMat(0xf59e0b, {
+      map: brassPbr.map,
+      bumpMap: brassPbr.bumpMap,
+      roughnessMap: brassPbr.roughnessMap,
+      roughness: 0.24,
+      metalness: 0.9,
+    });
   });
-  const runeMat = makeMat(0x22d3ee, {
-    emissive: 0x22d3ee,
-    emissiveIntensity: 2.4,
-    roughness: 0.12,
-  });
+  const runeMat = getCachedMaterial('ws_rune', () =>
+    makeMat(0x22d3ee, {
+      emissive: 0x22d3ee,
+      emissiveIntensity: 2.4,
+      roughness: 0.12,
+    })
+  );
 
   // Two-tier carved Estherian plinth + hammered brass collar + clockwork astrolabe rings
   addGeoPart(g, sharedGeo.cylinder, 2.2, 0.24, 2.2, 0, 0.12, 0, plinthMat);
@@ -4123,28 +4421,34 @@ export function buildShrineMesh(tx: number, ty: number): { group: THREE.Group; c
   const g = new THREE.Group();
   g.position.set((tx + 0.5) * SIM_TILE_WORLD_UNITS, 0, (ty + 0.5) * SIM_TILE_WORLD_UNITS);
 
-  const stonePbr = getTerrainPbrTextures('ruin');
-  const stoneMat = makeMat(0x8899aa, {
-    map: stonePbr.map,
-    bumpMap: stonePbr.bumpMap,
-    roughnessMap: stonePbr.roughnessMap,
-    roughness: 0.78,
+  const stoneMat = getCachedMaterial('shrine_stone', () => {
+    const stonePbr = getTerrainPbrTextures('ruin');
+    return makeMat(0x8899aa, {
+      map: stonePbr.map,
+      bumpMap: stonePbr.bumpMap,
+      roughnessMap: stonePbr.roughnessMap,
+      roughness: 0.78,
+    });
   });
-  const brassPbr = getHeroSurfacePbr('brass');
-  const brassMat = makeMat(0xf59e0b, {
-    map: brassPbr.map,
-    bumpMap: brassPbr.bumpMap,
-    roughnessMap: brassPbr.roughnessMap,
-    roughness: 0.24,
-    metalness: 0.88,
+  const brassMat = getCachedMaterial('bld_brass', () => {
+    const brassPbr = getHeroSurfacePbr('brass');
+    return makeMat(0xf59e0b, {
+      map: brassPbr.map,
+      bumpMap: brassPbr.bumpMap,
+      roughnessMap: brassPbr.roughnessMap,
+      roughness: 0.24,
+      metalness: 0.88,
+    });
   });
-  const waterMat = makeMat(0x22d3ee, {
-    emissive: 0x06b6d4,
-    emissiveIntensity: 1.25,
-    roughness: 0.08,
-    transparent: true,
-    opacity: 0.9,
-  });
+  const waterMat = getCachedMaterial('shrine_water', () =>
+    makeMat(0x22d3ee, {
+      emissive: 0x06b6d4,
+      emissiveIntensity: 1.25,
+      roughness: 0.08,
+      transparent: true,
+      opacity: 0.9,
+    })
+  );
   const crystalMat = makeMat(0x67e8f9, {
     emissive: 0x22d3ee,
     emissiveIntensity: 1.9,
@@ -4152,21 +4456,22 @@ export function buildShrineMesh(tx: number, ty: number): { group: THREE.Group; c
   });
 
   // Torchlight II Healing/Mana Ember Fountain with brass rim & twin sconces
-  addGeoPart(g, sharedGeo.cylinder, 2.15, 0.26, 2.15, 0, 0.13, 0, stoneMat);
-  addGeoPart(g, sharedGeo.cylinder, 1.88, 0.24, 1.88, 0, 0.36, 0, stoneMat);
-  addGeoPart(g, sharedGeo.cylinder, 1.92, 0.08, 1.92, 0, 0.48, 0, brassMat);
+  addGeoPart(g, sharedGeo.cylinder, 2.15, 0.26, 2.15, 0, 0.13, 0, stoneMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 1.88, 0.24, 1.88, 0, 0.36, 0, stoneMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 1.92, 0.08, 1.92, 0, 0.48, 0, brassMat, undefined, false);
   addGeoPart(g, sharedGeo.cylinder, 1.56, 0.28, 1.56, 0, 0.4, 0, waterMat, undefined, false);
-  addGeoPart(g, sharedGeo.cylinder, 0.48, 0.98, 0.48, 0, 0.9, 0, stoneMat);
-  addGeoPart(g, sharedGeo.cylinder, 0.26, 1.32, 0.26, -0.78, 0.9, 0, stoneMat);
-  addGeoPart(g, sharedGeo.cylinder, 0.26, 1.32, 0.26, 0.78, 0.9, 0, stoneMat);
-  addGeoPart(g, sharedGeo.cylinder, 0.32, 0.1, 0.32, -0.78, 1.54, 0, brassMat);
-  addGeoPart(g, sharedGeo.cylinder, 0.32, 0.1, 0.32, 0.78, 1.54, 0, brassMat);
+  addGeoPart(g, sharedGeo.cylinder, 0.48, 0.98, 0.48, 0, 0.9, 0, stoneMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 0.26, 1.32, 0.26, -0.78, 0.9, 0, stoneMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 0.26, 1.32, 0.26, 0.78, 0.9, 0, stoneMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 0.32, 0.1, 0.32, -0.78, 1.54, 0, brassMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 0.32, 0.1, 0.32, 0.78, 1.54, 0, brassMat, undefined, false);
   addGeoPart(g, sharedGeo.headSphere, 0.24, 0.24, 0.24, -0.78, 1.66, 0, crystalMat, undefined, false);
   addGeoPart(g, sharedGeo.headSphere, 0.24, 0.24, 0.24, 0.78, 1.66, 0, crystalMat, undefined, false);
 
   const crystal = new THREE.Mesh(sharedGeo.questDiamond, crystalMat);
   crystal.scale.set(1.3, 1.75, 1.3);
   crystal.position.set(0, 1.9, 0);
+  crystal.castShadow = false;
   g.add(crystal);
 
   return { group: g, crystal };
@@ -4176,38 +4481,54 @@ export function buildShopStallMesh(tx: number, ty: number): THREE.Group {
   const g = new THREE.Group();
   g.position.set((tx + 0.5) * SIM_TILE_WORLD_UNITS, 0, (ty + 0.5) * SIM_TILE_WORLD_UNITS);
 
-  const woodPbr = getHeroSurfacePbr('wood');
-  const clothPbr = getHeroSurfacePbr('cloth');
-  const brassPbr = getHeroSurfacePbr('brass');
-  const woodMat = makeMat(0x85522c, {
-    map: woodPbr.map,
-    bumpMap: woodPbr.bumpMap,
-    roughness: 0.78,
+  const woodMat = getCachedMaterial('bld_wood', () => {
+    const woodPbr = getHeroSurfacePbr('wood');
+    return makeMat(0x85522c, {
+      map: woodPbr.map,
+      bumpMap: woodPbr.bumpMap,
+      roughness: 0.78,
+    });
   });
-  const darkWoodMat = makeMat(0x523219, {
-    map: woodPbr.map,
-    bumpMap: woodPbr.bumpMap,
-    roughness: 0.82,
+  const darkWoodMat = getCachedMaterial('bld_darkWood', () => {
+    const woodPbr = getHeroSurfacePbr('wood');
+    return makeMat(0x523219, {
+      map: woodPbr.map,
+      bumpMap: woodPbr.bumpMap,
+      roughness: 0.82,
+    });
   });
-  const clothRed = makeMat(0xb91c1c, {
-    map: clothPbr.map,
-    bumpMap: clothPbr.bumpMap,
-    roughness: 0.76,
+  const clothRed = getCachedMaterial('stall_clothRed', () => {
+    const clothPbr = getHeroSurfacePbr('cloth');
+    return makeMat(0xb91c1c, {
+      map: clothPbr.map,
+      bumpMap: clothPbr.bumpMap,
+      roughness: 0.76,
+    });
   });
-  const clothTan = makeMat(0xfef3c7, {
-    map: clothPbr.map,
-    bumpMap: clothPbr.bumpMap,
-    roughness: 0.78,
+  const clothTan = getCachedMaterial('stall_clothTan', () => {
+    const clothPbr = getHeroSurfacePbr('cloth');
+    return makeMat(0xfef3c7, {
+      map: clothPbr.map,
+      bumpMap: clothPbr.bumpMap,
+      roughness: 0.78,
+    });
   });
-  const goldMat = makeMat(0xf59e0b, {
-    map: brassPbr.map,
-    bumpMap: brassPbr.bumpMap,
-    roughnessMap: brassPbr.roughnessMap,
-    roughness: 0.22,
-    metalness: 0.9,
+  const goldMat = getCachedMaterial('bld_brass', () => {
+    const brassPbr = getHeroSurfacePbr('brass');
+    return makeMat(0xf59e0b, {
+      map: brassPbr.map,
+      bumpMap: brassPbr.bumpMap,
+      roughnessMap: brassPbr.roughnessMap,
+      roughness: 0.22,
+      metalness: 0.9,
+    });
   });
-  const potionRed = makeMat(0xef4444, { emissive: 0xdc2626, emissiveIntensity: 0.95, roughness: 0.16 });
-  const potionBlue = makeMat(0x38bdf8, { emissive: 0x0284c7, emissiveIntensity: 0.95, roughness: 0.16 });
+  const potionRed = getCachedMaterial('stall_potRed', () =>
+    makeMat(0xef4444, { emissive: 0xdc2626, emissiveIntensity: 0.95, roughness: 0.16 })
+  );
+  const potionBlue = getCachedMaterial('stall_potBlue', () =>
+    makeMat(0x38bdf8, { emissive: 0x0284c7, emissiveIntensity: 0.95, roughness: 0.16 })
+  );
 
   addPart(g, 1.84, 0.84, 1.15, 0, 0.42, 0, woodMat);
   addPart(g, 1.94, 0.12, 1.25, 0, 0.84, 0, darkWoodMat);
@@ -4234,29 +4555,35 @@ export function buildShopStallMesh(tx: number, ty: number): THREE.Group {
 export function buildChestMesh(tx: number, ty: number, opened: boolean): THREE.Group {
   const g = new THREE.Group();
   g.position.set((tx + 0.5) * SIM_TILE_WORLD_UNITS, 0, (ty + 0.5) * SIM_TILE_WORLD_UNITS);
-  const woodPbr = getHeroSurfacePbr('wood');
-  const platePbr = getHeroSurfacePbr('plate');
-  const brassPbr = getHeroSurfacePbr('brass');
-  const woodMat = makeMat(0x7c4d2b, {
-    map: woodPbr.map,
-    bumpMap: woodPbr.bumpMap,
-    roughness: 0.72,
+  const woodMat = getCachedMaterial('chest_wood', () => {
+    const woodPbr = getHeroSurfacePbr('wood');
+    return makeMat(0x7c4d2b, {
+      map: woodPbr.map,
+      bumpMap: woodPbr.bumpMap,
+      roughness: 0.72,
+    });
   });
-  const metalMat = makeMat(0x475569, {
-    map: platePbr.map,
-    bumpMap: platePbr.bumpMap,
-    roughnessMap: platePbr.roughnessMap,
-    roughness: 0.34,
-    metalness: 0.84,
+  const metalMat = getCachedMaterial('chest_metal', () => {
+    const platePbr = getHeroSurfacePbr('plate');
+    return makeMat(0x475569, {
+      map: platePbr.map,
+      bumpMap: platePbr.bumpMap,
+      roughnessMap: platePbr.roughnessMap,
+      roughness: 0.34,
+      metalness: 0.84,
+    });
   });
-  const goldMat = makeMat(0xfbbf24, {
-    map: brassPbr.map,
-    bumpMap: brassPbr.bumpMap,
-    roughnessMap: brassPbr.roughnessMap,
-    roughness: 0.2,
-    metalness: 0.9,
-    emissive: opened ? 0x000000 : 0xd97706,
-    emissiveIntensity: opened ? 0 : 0.9,
+  const goldMat = getCachedMaterial(`chest_gold_${opened ? 'open' : 'closed'}`, () => {
+    const brassPbr = getHeroSurfacePbr('brass');
+    return makeMat(0xfbbf24, {
+      map: brassPbr.map,
+      bumpMap: brassPbr.bumpMap,
+      roughnessMap: brassPbr.roughnessMap,
+      roughness: 0.2,
+      metalness: 0.9,
+      emissive: opened ? 0x000000 : 0xd97706,
+      emissiveIntensity: opened ? 0 : 0.9,
+    });
   });
 
   addPart(g, 1.24, 0.56, 0.9, 0, 0.28, 0, woodMat);
@@ -4287,144 +4614,174 @@ export function buildChestMesh(tx: number, ty: number, opened: boolean): THREE.G
   return g;
 }
 
-export function buildDestructibleMesh(tx: number, ty: number): THREE.Group {
-  const g = new THREE.Group();
-  g.position.set((tx + 0.5) * SIM_TILE_WORLD_UNITS, 0, (ty + 0.5) * SIM_TILE_WORLD_UNITS);
-  g.rotation.y = (((tx * 17 + ty * 31) & 3) * Math.PI) / 2;
-
-  const variant = ((tx * 31 + ty * 17) >>> 0) % 4;
-  if (variant === 0) {
-    // Torchlight II Brass-Bound Ember Supply Crate
-    const tex = getTerrainPbrTextures('crate');
-    const brassPbr = getHeroSurfacePbr('brass');
-    const crateMat = makeMat(0xffffff, {
-      map: tex.map,
-      bumpMap: tex.bumpMap,
-      roughnessMap: tex.roughnessMap,
-      bumpScale: 0.06,
-      roughness: 0.78,
-      metalness: 0.18,
-    });
-    const brassMat = makeMat(0xf59e0b, {
-      map: brassPbr.map,
-      bumpMap: brassPbr.bumpMap,
-      roughnessMap: brassPbr.roughnessMap,
-      roughness: 0.24,
-      metalness: 0.88,
-    });
-    const emberSeal = makeMat(0x22d3ee, { emissive: 0x06b6d4, emissiveIntensity: 1.4, roughness: 0.15 });
-    addPart(g, 1.14, 1.14, 1.14, 0, 0.57, 0, crateMat);
-    addPart(g, 1.2, 0.12, 1.2, 0, 1.07, 0, brassMat);
-    addGeoPart(g, sharedGeo.questDiamond, 0.34, 0.34, 0.18, 0, 0.68, 0.56, emberSeal, undefined, false);
-  } else if (variant === 1) {
-    // Oak tavern barrel with hammered brass bands
-    const woodPbr = getHeroSurfacePbr('wood');
-    const brassPbr = getHeroSurfacePbr('brass');
-    const barrelMat = makeMat(0x8a582e, {
-      map: woodPbr.map,
-      bumpMap: woodPbr.bumpMap,
-      roughness: 0.78,
-      metalness: 0.08,
-    });
-    const lidMat = makeMat(0x6b4220, {
-      map: woodPbr.map,
-      bumpMap: woodPbr.bumpMap,
-      roughness: 0.84,
-    });
-    const brassMat = makeMat(0xd97706, {
-      map: brassPbr.map,
-      bumpMap: brassPbr.bumpMap,
-      roughnessMap: brassPbr.roughnessMap,
-      roughness: 0.28,
-      metalness: 0.86,
-    });
-    addGeoPart(g, sharedGeo.cylinder, 0.98, 1.18, 0.98, 0, 0.59, 0, barrelMat);
-    addGeoPart(g, sharedGeo.cylinder, 0.9, 1.22, 0.9, 0, 0.61, 0, lidMat);
-    addGeoPart(g, sharedGeo.cylinder, 1.04, 0.12, 1.04, 0, 0.28, 0, brassMat);
-    addGeoPart(g, sharedGeo.cylinder, 1.04, 0.12, 1.04, 0, 0.92, 0, brassMat);
-  } else if (variant === 2) {
-    // Gilded Estherian relic amphora / urn
-    const ruinPbr = getTerrainPbrTextures('ruin');
-    const brassPbr = getHeroSurfacePbr('brass');
-    const clayMat = makeMat(0xd96024, {
-      map: ruinPbr.map,
-      bumpMap: ruinPbr.bumpMap,
-      roughness: 0.55,
-      metalness: 0.14,
-    });
-    const goldMat = makeMat(0xfbbf24, {
-      map: brassPbr.map,
-      bumpMap: brassPbr.bumpMap,
-      roughnessMap: brassPbr.roughnessMap,
-      roughness: 0.22,
-      metalness: 0.9,
-    });
-    addGeoPart(g, sharedGeo.cylinder, 0.58, 0.24, 0.58, 0, 0.12, 0, clayMat);
-    addGeoPart(g, sharedGeo.headSphere, 1.9, 1.8, 1.9, 0, 0.58, 0, clayMat);
-    addGeoPart(g, sharedGeo.cylinder, 0.98, 0.1, 0.98, 0, 0.6, 0, goldMat);
-    addGeoPart(g, sharedGeo.cylinder, 0.42, 0.34, 0.42, 0, 1.02, 0, clayMat);
-    addGeoPart(g, sharedGeo.cylinder, 0.54, 0.1, 0.54, 0, 1.2, 0, goldMat);
-  } else {
-    // Torchlight II Glowing Ember Ore Cluster
-    const rockPbr = getTerrainPbrTextures('mountain');
-    const rockMat = makeMat(0xb8bec8, {
-      map: rockPbr.map,
-      bumpMap: rockPbr.bumpMap,
-      roughnessMap: rockPbr.roughnessMap,
-      bumpScale: 0.055,
-      roughness: 0.84,
-      metalness: 0.2,
-    });
-    const highZone = tx > 900;
-    const cryColor = highZone ? 0xfbbf24 : 0x22d3ee;
-    const cryMat = makeMat(cryColor, {
-      emissive: cryColor,
-      emissiveIntensity: 1.65,
-      roughness: 0.14,
-      metalness: 0.38,
-    });
-    addGeoPart(g, sharedGeo.facetedRock, 1.12, 0.58, 1.08, 0, 0.26, 0, rockMat);
-    addGeoPart(g, sharedGeo.questDiamond, 0.74, 1.82, 0.74, 0, 0.9, 0, cryMat, undefined, true, 0.08, 0.2, -0.06);
-    addGeoPart(g, sharedGeo.questDiamond, 0.54, 1.38, 0.54, -0.34, 0.68, 0.2, cryMat, undefined, true, 0.25, 0, 0.36);
-    addGeoPart(g, sharedGeo.questDiamond, 0.5, 1.2, 0.5, 0.34, 0.6, -0.18, cryMat, undefined, true, -0.22, 0, -0.32);
-  }
-  return g;
+export interface BossChestRig {
+  closed: THREE.Group;
+  open: THREE.Group;
+  sealGroup: THREE.Group;
+  auraRing: THREE.Mesh;
+  trimMat: THREE.MeshStandardMaterial;
+  lockGemMat: THREE.MeshStandardMaterial;
 }
 
-export const buildCrateMesh = buildDestructibleMesh;
+export function buildBossChestMesh(tx: number, ty: number): BossChestRig {
+  const closed = new THREE.Group();
+  const open = new THREE.Group();
+  const wx = (tx + 0.5) * SIM_TILE_WORLD_UNITS;
+  const wz = (ty + 0.5) * SIM_TILE_WORLD_UNITS;
+  closed.position.set(wx, 0, wz);
+  open.position.set(wx, 0, wz);
 
-export function buildLampMesh(tx: number, ty: number): THREE.Group {
-  const g = new THREE.Group();
-  g.position.set((tx + 0.5) * SIM_TILE_WORLD_UNITS, 0, (ty + 0.5) * SIM_TILE_WORLD_UNITS);
+  const woodPbr = getHeroSurfacePbr('wood');
   const platePbr = getHeroSurfacePbr('plate');
   const brassPbr = getHeroSurfacePbr('brass');
+
+  const obsidianWoodMat = makeMat(0x451a03, {
+    map: woodPbr.map,
+    bumpMap: woodPbr.bumpMap,
+    roughness: 0.58,
+    metalness: 0.14,
+  });
   const ironMat = makeMat(0x334155, {
     map: platePbr.map,
     bumpMap: platePbr.bumpMap,
     roughnessMap: platePbr.roughnessMap,
-    roughness: 0.34,
-    metalness: 0.85,
+    roughness: 0.32,
+    metalness: 0.88,
   });
-  const brassMat = makeMat(0xf59e0b, {
+  const trimMat = makeMat(0xfbbf24, {
     map: brassPbr.map,
     bumpMap: brassPbr.bumpMap,
     roughnessMap: brassPbr.roughnessMap,
-    roughness: 0.24,
-    metalness: 0.9,
+    roughness: 0.18,
+    metalness: 0.94,
+    emissive: 0xd97706,
+    emissiveIntensity: 0.55,
+  });
+  const lockGemMat = makeMat(0xef4444, {
+    emissive: 0xdc2626,
+    emissiveIntensity: 1.85,
+    roughness: 0.15,
+    metalness: 0.3,
+  });
+  const sealChainMat = makeMat(0x991b1b, {
+    emissive: 0xef4444,
+    emissiveIntensity: 1.35,
+    roughness: 0.28,
+    metalness: 0.72,
+  });
+
+  // Grand Stone Pedestal + Boss Chest Base (Closed)
+  addGeoPart(closed, sharedGeo.cylinder, 2.25, 0.24, 2.25, 0, 0.12, 0, ironMat);
+  addPart(closed, 1.72, 0.74, 1.24, 0, 0.61, 0, obsidianWoodMat);
+  addPart(closed, 1.78, 0.14, 1.3, 0, 0.94, 0, trimMat);
+  addPart(closed, 0.18, 0.76, 1.32, -0.66, 0.62, 0, trimMat);
+  addPart(closed, 0.18, 0.76, 1.32, 0.66, 0.62, 0, trimMat);
+  addGeoPart(
+    closed,
+    sharedGeo.cylinder,
+    1.22,
+    1.72,
+    0.72,
+    0,
+    1.04,
+    0,
+    obsidianWoodMat,
+    undefined,
+    true,
+    0,
+    0,
+    Math.PI / 2
+  );
+  addPart(closed, 0.36, 0.38, 0.18, 0, 0.9, 0.64, trimMat);
+  addGeoPart(closed, sharedGeo.questDiamond, 0.26, 0.32, 0.18, 0, 0.9, 0.74, lockGemMat, undefined, false);
+
+  // Crimson Runic Seal Chains wrapped around the Boss Chest while locked
+  const sealGroup = new THREE.Group();
+  const chainGeo = new THREE.TorusGeometry(0.86, 0.055, 8, 28);
+  const chain1 = new THREE.Mesh(chainGeo, sealChainMat);
+  chain1.position.set(0, 0.92, 0);
+  chain1.rotation.set(0.32, 0.55, 0.45);
+  sealGroup.add(chain1);
+  const chain2 = new THREE.Mesh(chainGeo, sealChainMat);
+  chain2.position.set(0, 0.92, 0);
+  chain2.rotation.set(-0.32, -0.55, -0.45);
+  sealGroup.add(chain2);
+  closed.add(sealGroup);
+
+  // Floor Rune Aura Ring
+  const auraMat = new THREE.MeshBasicMaterial({
+    color: 0xef4444,
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const auraRing = new THREE.Mesh(new THREE.RingGeometry(1.35, 1.65, 36), auraMat);
+  auraRing.rotation.x = -Math.PI / 2;
+  auraRing.position.set(0, 0.26, 0);
+  closed.add(auraRing);
+
+  // Open State (Treasure Glowing Inside)
+  addGeoPart(open, sharedGeo.cylinder, 2.25, 0.24, 2.25, 0, 0.12, 0, ironMat);
+  addPart(open, 1.72, 0.74, 1.24, 0, 0.61, 0, obsidianWoodMat);
+  addPart(open, 1.78, 0.14, 1.3, 0, 0.94, 0, trimMat);
+  addPart(open, 1.72, 0.28, 1.24, 0, 1.24, -0.56, obsidianWoodMat);
+  const treasureGlowMat = makeMat(0xfef08a, {
+    emissive: 0xfbbf24,
+    emissiveIntensity: 2.0,
+    roughness: 0.15,
+  });
+  addPart(open, 1.48, 0.24, 0.98, 0, 0.96, 0, treasureGlowMat, undefined, false);
+  open.visible = false;
+
+  return {
+    closed,
+    open,
+    sealGroup,
+    auraRing,
+    trimMat,
+    lockGemMat,
+  };
+}
+
+export function buildLampMesh(tx: number, ty: number): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set((tx + 0.5) * SIM_TILE_WORLD_UNITS, 0, (ty + 0.5) * SIM_TILE_WORLD_UNITS);
+  const ironMat = getCachedMaterial('lamp_iron', () => {
+    const platePbr = getHeroSurfacePbr('plate');
+    return makeMat(0x334155, {
+      map: platePbr.map,
+      bumpMap: platePbr.bumpMap,
+      roughnessMap: platePbr.roughnessMap,
+      roughness: 0.34,
+      metalness: 0.85,
+    });
+  });
+  const brassMat = getCachedMaterial('bld_brass', () => {
+    const brassPbr = getHeroSurfacePbr('brass');
+    return makeMat(0xf59e0b, {
+      map: brassPbr.map,
+      bumpMap: brassPbr.bumpMap,
+      roughnessMap: brassPbr.roughnessMap,
+      roughness: 0.24,
+      metalness: 0.9,
+    });
   });
   const isEmberCyan = (tx + ty) % 3 === 0;
-  const lanternMat = makeMat(isEmberCyan ? 0x67e8f9 : 0xfef08a, {
-    emissive: isEmberCyan ? 0x22d3ee : 0xf59e0b,
-    emissiveIntensity: 2.3,
-    roughness: 0.12,
-  });
-  addGeoPart(g, sharedGeo.cylinder, 0.54, 0.26, 0.54, 0, 0.13, 0, ironMat);
-  addGeoPart(g, sharedGeo.cylinder, 0.34, 0.22, 0.34, 0, 0.36, 0, brassMat);
-  addGeoPart(g, sharedGeo.cylinder, 0.15, 2.15, 0.15, 0, 1.48, 0, ironMat);
-  addGeoPart(g, sharedGeo.cylinder, 0.22, 0.12, 0.22, 0, 2.48, 0, brassMat);
-  addPart(g, 0.42, 0.09, 0.09, 0.16, 2.52, 0, brassMat);
+  const lanternMat = getCachedMaterial(`lamp_glass_${isEmberCyan ? 'cyan' : 'amber'}`, () =>
+    makeMat(isEmberCyan ? 0x67e8f9 : 0xfef08a, {
+      emissive: isEmberCyan ? 0x22d3ee : 0xf59e0b,
+      emissiveIntensity: 2.3,
+      roughness: 0.12,
+    })
+  );
+  addGeoPart(g, sharedGeo.cylinder, 0.54, 0.26, 0.54, 0, 0.13, 0, ironMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 0.34, 0.22, 0.34, 0, 0.36, 0, brassMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 0.15, 2.15, 0.15, 0, 1.48, 0, ironMat, undefined, false);
+  addGeoPart(g, sharedGeo.cylinder, 0.22, 0.12, 0.22, 0, 2.48, 0, brassMat, undefined, false);
+  addPart(g, 0.42, 0.09, 0.09, 0.16, 2.52, 0, brassMat, undefined, false);
   addGeoPart(g, sharedGeo.cylinder, 0.36, 0.44, 0.36, 0.3, 2.24, 0, lanternMat, undefined, false);
-  addGeoPart(g, sharedGeo.cone, 0.54, 0.24, 0.54, 0.3, 2.54, 0, brassMat);
+  addGeoPart(g, sharedGeo.cone, 0.54, 0.24, 0.54, 0.3, 2.54, 0, brassMat, undefined, false);
   return g;
 }
 
@@ -4591,31 +4948,44 @@ export function buildHerbMesh(kind: HerbKind): THREE.Group {
 
 export function buildWindmillMesh(): THREE.Group {
   const g = new THREE.Group();
-  const stonePbr = getBuildingWallPbr('#d6d3d1');
-  const wallMat = makeMat(0xffffff, {
-    map: stonePbr.map,
-    bumpMap: stonePbr.bumpMap,
-    bumpScale: 0.04,
-    roughness: 0.85,
+  const wallMat = getCachedMaterial('windmill_wall', () => {
+    const stonePbr = getBuildingWallPbr('#d6d3d1');
+    return makeMat(0xffffff, {
+      map: stonePbr.map,
+      bumpMap: stonePbr.bumpMap,
+      bumpScale: 0.04,
+      roughness: 0.85,
+    });
   });
-  const roofPbr = getRoofShinglePbr('#b45309', '#fde68a');
-  const roofMat = makeMat(0xffffff, {
-    map: roofPbr.map,
-    bumpMap: roofPbr.bumpMap,
-    bumpScale: 0.04,
-    roughness: 0.72,
+  const roofMat = getCachedMaterial('windmill_roof', () => {
+    const roofPbr = getRoofShinglePbr('#b45309', '#fde68a');
+    return makeMat(0xffffff, {
+      map: roofPbr.map,
+      bumpMap: roofPbr.bumpMap,
+      bumpScale: 0.04,
+      roughness: 0.72,
+    });
   });
-  const woodMat = makeMat(0x78350f, { roughness: 0.86 });
-  const sailMat = makeMat(0xfef3c7, { roughness: 0.75 });
-  sailMat.side = THREE.DoubleSide;
+  const woodMat = getCachedMaterial('windmill_wood', () => makeMat(0x78350f, { roughness: 0.86 }));
+  const sailMat = getCachedMaterial('windmill_sail', () => {
+    const m = makeMat(0xfef3c7, { roughness: 0.75 });
+    m.side = THREE.DoubleSide;
+    return m;
+  });
 
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 2.35, 6.4, 12), wallMat);
+  const baseGeo = getCachedGeometry('windmill_base', () => new THREE.CylinderGeometry(1.75, 2.35, 6.4, 12));
+  const roofGeo = getCachedGeometry('windmill_roof', () => new THREE.ConeGeometry(2.15, 2.3, 12));
+  const hubGeo = getCachedGeometry('windmill_hub', () => new THREE.CylinderGeometry(0.32, 0.32, 0.55, 10));
+  const sparGeo = getCachedGeometry('windmill_spar', () => new THREE.CylinderGeometry(0.08, 0.1, 4.4, 8));
+  const sailGeo = getCachedGeometry('windmill_sail', () => new THREE.PlaneGeometry(1.05, 3.4));
+
+  const base = new THREE.Mesh(baseGeo, wallMat);
   base.position.y = 3.1;
   base.castShadow = true;
   base.receiveShadow = true;
   g.add(base);
 
-  const roof = new THREE.Mesh(new THREE.ConeGeometry(2.15, 2.3, 12), roofMat);
+  const roof = new THREE.Mesh(roofGeo, roofMat);
   roof.position.y = 7.25;
   roof.castShadow = true;
   g.add(roof);
@@ -4624,19 +4994,19 @@ export function buildWindmillMesh(): THREE.Group {
   hubGroup.position.set(0, 5.4, 1.92);
   hubGroup.userData.isWindmillBlades = true;
 
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.55, 10), woodMat);
+  const hub = new THREE.Mesh(hubGeo, woodMat);
   hub.rotation.x = Math.PI / 2;
   hubGroup.add(hub);
 
   for (let i = 0; i < 4; i++) {
     const armGroup = new THREE.Group();
     armGroup.rotation.z = (i * Math.PI) / 2;
-    const spar = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 4.4, 8), woodMat);
+    const spar = new THREE.Mesh(sparGeo, woodMat);
     spar.position.y = 2.2;
-    spar.castShadow = true;
+    spar.castShadow = false;
     armGroup.add(spar);
 
-    const sail = new THREE.Mesh(new THREE.PlaneGeometry(1.05, 3.4), sailMat);
+    const sail = new THREE.Mesh(sailGeo, sailMat);
     sail.position.set(0.58, 2.45, 0.04);
     sail.rotation.y = 0.14;
     sail.castShadow = true;
@@ -4744,6 +5114,329 @@ export function buildOverWaterShrineMesh(): THREE.Group {
   g.add(subBeam);
 
   return g;
+}
+
+export function buildSignpostMesh(sign: WorldSignpost): THREE.Group {
+  const g = new THREE.Group();
+  const stoneMat = getCachedMaterial('sign_stone', () => makeMat(0x64748b, { roughness: 0.88 }));
+  const woodMat = getCachedMaterial('sign_wood', () => makeMat(0x4a2e18, { roughness: 0.82 }));
+  const brassMat = getCachedMaterial('sign_brass', () => makeMat(0xd97706, { roughness: 0.35, metalness: 0.8 }));
+  const ironMat = getCachedMaterial('sign_iron', () => makeMat(0x1e293b, { roughness: 0.45, metalness: 0.85 }));
+  const lanternGlassMat = getCachedMaterial('sign_lanternGlass', () =>
+    makeMat(0xfef08a, {
+      emissive: 0xf59e0b,
+      emissiveIntensity: 2.2,
+      roughness: 0.2,
+    })
+  );
+
+  // 1. Octagonal carved stone pedestal
+  const plinth = new THREE.Mesh(
+    getCachedGeometry('sign_plinth', () => new THREE.CylinderGeometry(0.52, 0.64, 0.48, 8)),
+    stoneMat
+  );
+  plinth.position.y = 0.24;
+  plinth.castShadow = false;
+  plinth.receiveShadow = true;
+  g.add(plinth);
+
+  // 2. Heavy carved timber post
+  const post = new THREE.Mesh(
+    getCachedGeometry('sign_post', () => new THREE.CylinderGeometry(0.18, 0.22, 3.4, 8)),
+    woodMat
+  );
+  post.position.y = 1.9;
+  post.castShadow = false;
+  post.receiveShadow = true;
+  g.add(post);
+
+  // 3. Brass reinforcement collars
+  const bandGeo = getCachedGeometry('sign_band', () => new THREE.CylinderGeometry(0.24, 0.24, 0.08, 8));
+  for (const by of [0.55, 1.7, 3.1]) {
+    const band = new THREE.Mesh(bandGeo, brassMat);
+    band.position.y = by;
+    g.add(band);
+  }
+
+  // 4. Directional signboard with readable canvas texture
+  const signTex = getRoadSignTexture(sign.lines, sign.accentHex);
+  const signMat = new THREE.MeshBasicMaterial({
+    map: signTex,
+    color: 0xffffff,
+    side: THREE.DoubleSide,
+  });
+  const boardGeo = getCachedGeometry('sign_board', () => new THREE.PlaneGeometry(2.2, 1.1));
+
+  // Front face
+  const boardFront = new THREE.Mesh(boardGeo, signMat);
+  boardFront.position.set(0.68, 2.55, 0.04);
+  g.add(boardFront);
+
+  // Back face (so readable from both sides along road)
+  const boardBack = new THREE.Mesh(boardGeo, signMat);
+  boardBack.position.set(0.68, 2.55, -0.04);
+  boardBack.rotation.y = Math.PI;
+  g.add(boardBack);
+
+  // Wooden backing plate & frame
+  const frame = new THREE.Mesh(
+    getCachedGeometry('sign_frame', () => new THREE.BoxGeometry(2.26, 1.16, 0.07)),
+    woodMat
+  );
+  frame.position.set(0.68, 2.55, 0);
+  frame.castShadow = false;
+  g.add(frame);
+
+  // 5. Wrought iron lantern arm & hanging lantern
+  const arm = new THREE.Mesh(
+    getCachedGeometry('sign_arm', () => new THREE.BoxGeometry(0.72, 0.07, 0.07)),
+    ironMat
+  );
+  arm.position.set(-0.36, 3.15, 0);
+  g.add(arm);
+
+  const chain = new THREE.Mesh(
+    getCachedGeometry('sign_chain', () => new THREE.CylinderGeometry(0.02, 0.02, 0.35, 6)),
+    ironMat
+  );
+  chain.position.set(-0.65, 2.95, 0);
+  g.add(chain);
+
+  const lantern = new THREE.Mesh(
+    getCachedGeometry('sign_lantern', () => new THREE.BoxGeometry(0.28, 0.36, 0.28)),
+    ironMat
+  );
+  lantern.position.set(-0.65, 2.7, 0);
+  lantern.castShadow = false;
+  g.add(lantern);
+
+  const lanternCore = new THREE.Mesh(
+    getCachedGeometry('sign_lanternCore', () => new THREE.BoxGeometry(0.2, 0.26, 0.2)),
+    lanternGlassMat
+  );
+  lanternCore.position.set(-0.65, 2.7, 0);
+  lanternCore.userData.isSignLantern = true;
+  g.add(lanternCore);
+
+  // 6. Spinning Guide Crystal on top of post
+  const crystalMat = getCachedMaterial(`sign_crystal_${sign.crystalColor}`, () =>
+    makeMat(sign.crystalColor, {
+      emissive: sign.crystalColor,
+      emissiveIntensity: 1.8,
+      roughness: 0.15,
+      metalness: 0.3,
+    })
+  );
+  const crystal = new THREE.Mesh(
+    getCachedGeometry('sign_crystal', () => new THREE.OctahedronGeometry(0.32, 0)),
+    crystalMat
+  );
+  crystal.position.set(0, 3.85, 0);
+  crystal.userData.spinCrystal = true;
+  g.add(crystal);
+
+  return g;
+}
+
+export interface BorderGateRig {
+  group: THREE.Group;
+  gate: WorldBorderGate;
+  barrierMesh: THREE.Mesh;
+  barrierMat: THREE.MeshBasicMaterial;
+  barrierLight: THREE.PointLight;
+  signSprite: THREE.Sprite;
+  lockedSignTex: THREE.CanvasTexture;
+  unlockedSignTex: THREE.CanvasTexture;
+  lockedBarrierTex: THREE.CanvasTexture;
+  unlockedBarrierTex: THREE.CanvasTexture;
+  crystals: THREE.Mesh[];
+  brazierFlames: THREE.Mesh[];
+  unlocked: boolean;
+  wx: number;
+  wz: number;
+}
+
+export function buildBorderGateMesh(gate: WorldBorderGate, initiallyUnlocked = false): BorderGateRig {
+  const group = new THREE.Group();
+  const stoneMat = getCachedMaterial('gate_stone', () => {
+    const stonePbr = getBuildingWallPbr('#64748b');
+    return makeMat(0xffffff, {
+      map: stonePbr.map,
+      bumpMap: stonePbr.bumpMap,
+      bumpScale: 0.05,
+      roughness: 0.85,
+      metalness: 0.1,
+    });
+  });
+  const darkStoneMat = getCachedMaterial('gate_darkStone', () => makeMat(0x334155, { roughness: 0.82 }));
+  const ironMat = getCachedMaterial('gate_iron', () => makeMat(0x1e293b, { roughness: 0.45, metalness: 0.85 }));
+  const fireMat = getCachedMaterial('gate_fire', () =>
+    makeMat(0xf97316, {
+      emissive: 0xea580c,
+      emissiveIntensity: 2.4,
+      roughness: 0.2,
+    })
+  );
+
+  const spanW = 14.0;
+  const pillarW = 2.2;
+  const pillarH = 7.2;
+  const halfSpan = spanW * 0.5;
+
+  const plinthGeo = getCachedGeometry('gate_plinth', () => new THREE.BoxGeometry(pillarW * 1.25, 0.8, pillarW * 1.25));
+  const pillarGeo = getCachedGeometry('gate_pillar', () => new THREE.BoxGeometry(pillarW, pillarH, pillarW));
+  const crownGeo = getCachedGeometry('gate_crown', () => new THREE.BoxGeometry(pillarW * 1.15, 0.7, pillarW * 1.15));
+  const lintelGeo = getCachedGeometry('gate_lintel', () => new THREE.BoxGeometry(spanW + pillarW, 1.4, 2.2));
+  const archTrimGeo = getCachedGeometry('gate_archTrim', () => new THREE.BoxGeometry(spanW - 0.4, 0.3, 2.3));
+  const pedGeo = getCachedGeometry('gate_ped', () => new THREE.BoxGeometry(1.4, 1.2, 1.4));
+  const statueGeo = getCachedGeometry('gate_statue', () => new THREE.BoxGeometry(0.9, 2.2, 0.7));
+  const spearGeo = getCachedGeometry('gate_spear', () => new THREE.CylinderGeometry(0.04, 0.04, 4.2, 8));
+  const bowlGeo = getCachedGeometry('gate_bowl', () => new THREE.CylinderGeometry(0.55, 0.35, 0.65, 8));
+  const bPedGeo = getCachedGeometry('gate_bPed', () => new THREE.CylinderGeometry(0.24, 0.3, 0.9, 8));
+  const flameGeo = getCachedGeometry('gate_flame', () => new THREE.ConeGeometry(0.35, 0.75, 8));
+  const barrierGeo = getCachedGeometry('gate_barrier', () => new THREE.PlaneGeometry(spanW - 0.4, pillarH - 0.8, 16, 8));
+  const crystalGeo = getCachedGeometry('gate_crystal', () => new THREE.OctahedronGeometry(0.65, 0));
+
+  // 1. Left and Right Fortress Tower Pillars
+  for (const sx of [-halfSpan, halfSpan]) {
+    // Plinth
+    const plinth = new THREE.Mesh(plinthGeo, darkStoneMat);
+    plinth.position.set(sx, 0.4, 0);
+    plinth.castShadow = false;
+    plinth.receiveShadow = true;
+    group.add(plinth);
+
+    // Main pillar column
+    const pillar = new THREE.Mesh(pillarGeo, stoneMat);
+    pillar.position.set(sx, pillarH * 0.5 + 0.4, 0);
+    pillar.castShadow = true;
+    pillar.receiveShadow = true;
+    group.add(pillar);
+
+    // Tower battlement crown
+    const crown = new THREE.Mesh(crownGeo, darkStoneMat);
+    crown.position.set(sx, pillarH + 0.75, 0);
+    crown.castShadow = false;
+    group.add(crown);
+  }
+
+  // 2. Connecting Cross Lintel / Archway Bridge
+  const lintel = new THREE.Mesh(lintelGeo, stoneMat);
+  lintel.position.set(0, pillarH + 0.3, 0);
+  lintel.castShadow = true;
+  group.add(lintel);
+
+  const archTrim = new THREE.Mesh(archTrimGeo, darkStoneMat);
+  archTrim.position.set(0, pillarH - 0.45, 0);
+  group.add(archTrim);
+
+  // 3. Sentinel Guard Statues on Front Pedestals
+  for (const sx of [-halfSpan - 1.6, halfSpan + 1.6]) {
+    const ped = new THREE.Mesh(pedGeo, darkStoneMat);
+    ped.position.set(sx, 0.6, 1.8);
+    ped.castShadow = false;
+    group.add(ped);
+
+    // Stylized armored sentinel guardian statue
+    const statue = new THREE.Mesh(statueGeo, stoneMat);
+    statue.position.set(sx, 2.3, 1.8);
+    statue.castShadow = false;
+    group.add(statue);
+
+    const spear = new THREE.Mesh(spearGeo, ironMat);
+    spear.position.set(sx + (sx < 0 ? -0.45 : 0.45), 2.9, 2.1);
+    group.add(spear);
+  }
+
+  // 4. Fire Braziers flanking the gate road
+  const brazierFlames: THREE.Mesh[] = [];
+  for (const sx of [-halfSpan + 1.8, halfSpan - 1.8]) {
+    const bowl = new THREE.Mesh(bowlGeo, ironMat);
+    bowl.position.set(sx, 1.2, 1.4);
+    group.add(bowl);
+
+    const pedestal = new THREE.Mesh(bPedGeo, darkStoneMat);
+    pedestal.position.set(sx, 0.45, 1.4);
+    group.add(pedestal);
+
+    const flame = new THREE.Mesh(flameGeo, fireMat);
+    flame.position.set(sx, 1.8, 1.4);
+    flame.userData.isBrazierFlame = true;
+    brazierFlames.push(flame);
+    group.add(flame);
+  }
+
+  // 5. Floating Runic Barrier Across Opening
+  const lockedBarrierTex = getBorderBarrierTexture(false);
+  const unlockedBarrierTex = getBorderBarrierTexture(true);
+  const barrierMat = new THREE.MeshBasicMaterial({
+    map: initiallyUnlocked ? unlockedBarrierTex : lockedBarrierTex,
+    transparent: true,
+    opacity: initiallyUnlocked ? 0.28 : 0.76,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+
+  const barrierMesh = new THREE.Mesh(barrierGeo, barrierMat);
+  barrierMesh.position.set(0, (pillarH - 0.8) * 0.5 + 0.4, 0);
+  barrierMesh.userData.isBorderBarrier = true;
+  group.add(barrierMesh);
+
+  // 6. Overhead Archway Road Sign
+  const lockedSignTex = getBorderSignTexture(false, gate.toName, gate.requiredLevel);
+  const unlockedSignTex = getBorderSignTexture(true, gate.toName, gate.requiredLevel);
+  const signSpriteMat = new THREE.SpriteMaterial({
+    map: initiallyUnlocked ? unlockedSignTex : lockedSignTex,
+    transparent: true,
+    depthTest: true,
+  });
+  const signSprite = new THREE.Sprite(signSpriteMat);
+  signSprite.position.set(0, pillarH + 1.8, 0);
+  signSprite.scale.set(6.8, 1.7, 1);
+  group.add(signSprite);
+
+  // 7. Tower Apex Floating Power Crystals
+  const crystals: THREE.Mesh[] = [];
+  const crystalMat = makeMat(initiallyUnlocked ? 0x34d399 : 0xef4444, {
+    emissive: initiallyUnlocked ? 0x10b981 : 0xdc2626,
+    emissiveIntensity: 2.1,
+    roughness: 0.15,
+  });
+  for (const sx of [-halfSpan, halfSpan]) {
+    const cry = new THREE.Mesh(crystalGeo, crystalMat);
+    cry.position.set(sx, pillarH + 2.1, 0);
+    cry.userData.spinCrystal = true;
+    crystals.push(cry);
+    group.add(cry);
+  }
+
+  // 8. Gate Archway PointLight
+  const barrierLight = new THREE.PointLight(
+    initiallyUnlocked ? 0x10b981 : 0xef4444,
+    initiallyUnlocked ? 2.8 : 4.5,
+    22,
+    1.4
+  );
+  barrierLight.position.set(0, 3.8, 0);
+  group.add(barrierLight);
+
+  return {
+    group,
+    gate,
+    barrierMesh,
+    barrierMat,
+    barrierLight,
+    signSprite,
+    lockedSignTex,
+    unlockedSignTex,
+    lockedBarrierTex,
+    unlockedBarrierTex,
+    crystals,
+    brazierFlames,
+    unlocked: initiallyUnlocked,
+    wx: gate.tx * SIM_TILE_WORLD_UNITS,
+    wz: gate.ty * SIM_TILE_WORLD_UNITS,
+  };
 }
 
 

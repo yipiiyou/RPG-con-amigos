@@ -15,11 +15,14 @@ import type {
   GameSnapshot,
   HeroClassId,
   ItemSlot,
+  PlayerEntity,
   PlayerInput,
   QuickbarSlotEntry,
   RoomSummary,
+  RtcSignalPayload,
   ServerWsMessage,
   StatUpgradeKey,
+  VoicePeerInfo,
 } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -40,11 +43,55 @@ function createGeminiClient(): GoogleGenAI | null {
   });
 }
 
+const ZERO_INPUT: PlayerInput = {
+  moveX: 0,
+  moveY: 0,
+  aimX: 0,
+  aimY: 0,
+  aimZ: 0,
+  basic: false,
+  castSkillId: null,
+  jump: false,
+  potionHp: false,
+  potionMp: false,
+  potionEnergy: false,
+  potionSmart: false,
+  interact: false,
+  blocking: false,
+};
+
+const RECONNECT_GRACE_MS = 45_000;
+const WS_HEARTBEAT_MS = 15_000;
+const WS_STALE_TIMEOUT_MS = 32_000;
+const WS_BACKPRESSURE_LIMIT = 256 * 1024;
+
 interface ConnectedClient {
   ws: WebSocket;
   playerId: string;
+  sessionToken: string;
   playerName: string;
+  classId: HeroClassId;
   roomCode: string | null;
+  voiceMuted: boolean;
+  voiceDeafened: boolean;
+  isAlive: boolean;
+  lastActiveAt: number;
+  lastSentChestsLen: number;
+  lastSentLearnedLen: number;
+  lastSentCompletedLen: number;
+  lastSentWaystonesLen: number;
+  lastSentSnapshotTick: number;
+}
+
+interface PendingReconnect {
+  roomCode: string;
+  playerId: string;
+  playerName: string;
+  classId: HeroClassId;
+  sessionToken: string;
+  voiceMuted: boolean;
+  voiceDeafened: boolean;
+  timer: NodeJS.Timeout;
 }
 
 interface GameRoom {
@@ -54,10 +101,49 @@ interface GameRoom {
   sim: RpgSimulation;
   clients: Map<string, ConnectedClient>;
   chat: ChatMessage[];
+  lastStepAtMs: number;
   timer: NodeJS.Timeout;
 }
 
 const rooms = new Map<string, GameRoom>();
+const pendingReconnects = new Map<string, PendingReconnect>();
+
+function pendingKey(roomCode: string, sessionToken: string): string {
+  return `${roomCode}:${sessionToken}`;
+}
+
+function countPendingForRoom(roomCode: string): number {
+  let count = 0;
+  for (const entry of pendingReconnects.values()) {
+    if (entry.roomCode === roomCode) count++;
+  }
+  return count;
+}
+
+function clearPendingForRoom(roomCode: string) {
+  for (const [k, entry] of pendingReconnects.entries()) {
+    if (entry.roomCode === roomCode) {
+      clearTimeout(entry.timer);
+      pendingReconnects.delete(k);
+    }
+  }
+}
+
+function findRoomClientBySessionToken(room: GameRoom, sessionToken: string): ConnectedClient | undefined {
+  if (!sessionToken) return undefined;
+  for (const c of room.clients.values()) {
+    if (c.sessionToken === sessionToken) return c;
+  }
+  return undefined;
+}
+
+function resetClientSyncCounters(client: ConnectedClient) {
+  client.lastSentChestsLen = -1;
+  client.lastSentLearnedLen = -1;
+  client.lastSentCompletedLen = -1;
+  client.lastSentWaystonesLen = -1;
+  client.lastSentSnapshotTick = -1;
+}
 
 function sanitizeText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
@@ -79,36 +165,95 @@ function sendMsg(ws: WebSocket, msg: ServerWsMessage) {
   }
 }
 
-function buildFilteredSnapshot(sim: RpgSimulation, viewerDungeonId: string | null): GameSnapshot {
+function slimRemotePlayer(p: PlayerEntity): PlayerEntity {
+  return {
+    ...p,
+    learnedSkills: [],
+    skillMastery: {},
+    skillMasteryXp: {},
+    skillCooldowns: {},
+    inventory: [],
+    materials: {},
+    completedQuestIds: [],
+    activeQuests: [],
+    discoveredWaystones: [],
+  };
+}
+
+function buildFilteredSnapshot(
+  sim: RpgSimulation,
+  viewerId: string,
+  viewerDungeonId: string | null,
+  opts: {
+    forceFull?: boolean;
+    omitChests?: boolean;
+    omitSelfStatic?: boolean;
+  } = {}
+): GameSnapshot {
   const snap = sim.snapshot;
   const players = snap.players;
   const worldPlayers = players.filter((p) => (p.activeDungeonId ?? null) === viewerDungeonId);
+
+  const visiblePlayers = players.map((p) => {
+    if (p.id !== viewerId) return slimRemotePlayer(p);
+    if (!opts.forceFull && opts.omitSelfStatic) {
+      return {
+        ...p,
+        learnedSkills: [],
+        completedQuestIds: [],
+        discoveredWaystones: [],
+      };
+    }
+    return p;
+  });
+
   const visibleEnemies = snap.enemies.filter((e) => {
     if ((e.dungeonId ?? null) !== viewerDungeonId) return false;
     if (e.isBoss || viewerDungeonId !== null) return true;
     for (const p of worldPlayers) {
-      if (Math.hypot(e.x - p.x, e.y - p.y) < 1350) return true;
+      if (Math.hypot(e.x - p.x, e.y - p.y) < 950) return true;
     }
     return false;
   });
+
   const visibleHerbs =
     viewerDungeonId !== null
       ? []
       : snap.herbs.filter((h) => {
           for (const p of worldPlayers) {
-            if (Math.hypot(h.x - p.x, h.y - p.y) < 1600) return true;
+            if (Math.hypot(h.x - p.x, h.y - p.y) < 620) return true;
           }
           return false;
         });
+
+  const visibleGroundLoot =
+    viewerDungeonId !== null
+      ? snap.groundLoot.filter((l) => (l.dungeonId ?? null) === viewerDungeonId)
+      : snap.groundLoot.filter((l) => {
+          if (l.dungeonId) return false;
+          for (const p of worldPlayers) {
+            if (Math.hypot(l.x - p.x, l.y - p.y) < 950) return true;
+          }
+          return false;
+        });
+
+  const activeShrineCooldowns: Record<string, number> = {};
+  for (const [sk, cd] of Object.entries(snap.shrineCooldowns)) {
+    if (cd > 0) activeShrineCooldowns[sk] = cd;
+  }
+
   return {
     ...snap,
+    players: visiblePlayers,
     enemies: visibleEnemies,
     herbs: visibleHerbs,
     projectiles: snap.projectiles.filter((prj) => (prj.dungeonId ?? null) === viewerDungeonId),
     zones: snap.zones.filter((z) => (z.dungeonId ?? null) === viewerDungeonId),
-    groundLoot: snap.groundLoot.filter((l) => (l.dungeonId ?? null) === viewerDungeonId),
+    groundLoot: visibleGroundLoot,
     deathBags: snap.deathBags.filter((b) => (b.dungeonId ?? null) === viewerDungeonId),
     effects: snap.effects.filter((fx) => (fx.dungeonId ?? null) === viewerDungeonId),
+    openedChests: !opts.forceFull && opts.omitChests ? [] : snap.openedChests,
+    shrineCooldowns: activeShrineCooldowns,
   };
 }
 
@@ -121,22 +266,60 @@ function broadcastToRoom(room: GameRoom, msg: ServerWsMessage) {
   }
 }
 
+function broadcastVoicePeers(room: GameRoom) {
+  const peers: VoicePeerInfo[] = [];
+  for (const client of room.clients.values()) {
+    const p = room.sim.snapshot.players.find((pl) => pl.id === client.playerId);
+    peers.push({
+      playerId: client.playerId,
+      playerName: client.playerName,
+      classId: p?.classId ?? client.classId ?? 'knight',
+      muted: client.voiceMuted,
+      deafened: client.voiceDeafened,
+    });
+  }
+  broadcastToRoom(room, { type: 'rtc:peers', peers });
+}
+
 function broadcastRoomSnapshots(room: GameRoom) {
-  const cache = new Map<string, string>();
+  const snap = room.sim.snapshot;
+  const chestsLen = snap.openedChests.length;
+
   for (const client of room.clients.values()) {
     if (client.ws.readyState !== WebSocket.OPEN) continue;
-    const p = room.sim.snapshot.players.find((pl) => pl.id === client.playerId);
+    if (client.ws.bufferedAmount > WS_BACKPRESSURE_LIMIT) continue;
+
+    const p = snap.players.find((pl) => pl.id === client.playerId);
     const dngId = p?.activeDungeonId ?? null;
-    const cacheKey = dngId ?? '__overworld__';
-    let payload = cache.get(cacheKey);
-    if (!payload) {
-      payload = JSON.stringify({
-        type: 'state:snapshot',
-        snapshot: buildFilteredSnapshot(room.sim, dngId),
-      } satisfies ServerWsMessage);
-      cache.set(cacheKey, payload);
+    const isTickForward =
+      client.lastSentSnapshotTick >= 0 && snap.tick >= client.lastSentSnapshotTick;
+
+    const omitChests = isTickForward && client.lastSentChestsLen === chestsLen;
+    const omitSelfStatic =
+      Boolean(p) &&
+      isTickForward &&
+      client.lastSentLearnedLen === p!.learnedSkills.length &&
+      client.lastSentCompletedLen === p!.completedQuestIds.length &&
+      client.lastSentWaystonesLen === p!.discoveredWaystones.length;
+
+    const msg: ServerWsMessage = {
+      type: 'state:snapshot',
+      snapshot: buildFilteredSnapshot(room.sim, client.playerId, dngId, {
+        omitChests,
+        omitSelfStatic,
+      }),
+      ...(omitChests ? { chestsOmitted: true } : {}),
+      ...(omitSelfStatic ? { selfStaticOmitted: true } : {}),
+    };
+
+    client.ws.send(JSON.stringify(msg));
+    client.lastSentChestsLen = chestsLen;
+    client.lastSentSnapshotTick = snap.tick;
+    if (p) {
+      client.lastSentLearnedLen = p.learnedSkills.length;
+      client.lastSentCompletedLen = p.completedQuestIds.length;
+      client.lastSentWaystonesLen = p.discoveredWaystones.length;
     }
-    client.ws.send(payload);
   }
 }
 
@@ -147,7 +330,7 @@ function getRoomSummaries(): RoomSummary[] {
     list.push({
       code: room.code,
       name: room.name,
-      playerCount: room.clients.size,
+      playerCount: room.clients.size + countPendingForRoom(room.code),
       maxPlayers: room.maxPlayers,
       topLevel,
     });
@@ -175,39 +358,89 @@ function createRoom(roomName: string, maxPlayers: number): GameRoom {
         system: true,
       },
     ],
+    lastStepAtMs: Date.now(),
     timer: setInterval(() => {
-      sim.step(0.05);
+      const now = Date.now();
+      const dt = Math.min(0.08, Math.max(0.015, (now - room.lastStepAtMs) / 1000));
+      room.lastStepAtMs = now;
+      sim.step(dt);
       broadcastRoomSnapshots(room);
-    }, 50),
+    }, 62),
   };
 
   rooms.set(code, room);
   return room;
 }
 
-function leaveCurrentRoom(client: ConnectedClient) {
-  if (!client.roomCode) return;
-  const room = rooms.get(client.roomCode);
+function finalizeRemovePlayer(room: GameRoom, playerId: string, playerName: string, announce: boolean) {
+  room.clients.delete(playerId);
+  room.sim.removePlayer(playerId);
+
+  if (announce) {
+    const sysMsg: ChatMessage = {
+      id: `sys_${Date.now()}_${Math.random()}`,
+      sender: 'Sistema',
+      text: `${playerName} salió de la partida.`,
+      timestamp: Date.now(),
+      system: true,
+    };
+    room.chat = [...room.chat.slice(-39), sysMsg];
+    broadcastToRoom(room, { type: 'chat:message', message: sysMsg });
+  }
+
+  if (room.clients.size === 0 && countPendingForRoom(room.code) === 0) {
+    clearInterval(room.timer);
+    clearPendingForRoom(room.code);
+    rooms.delete(room.code);
+  } else if (room.clients.size > 0) {
+    broadcastVoicePeers(room);
+  }
+}
+
+function leaveCurrentRoom(client: ConnectedClient, immediate = true) {
+  const code = client.roomCode;
+  if (!code) return;
+  const room = rooms.get(code);
   client.roomCode = null;
+  resetClientSyncCounters(client);
   if (!room) return;
 
-  room.clients.delete(client.playerId);
-  room.sim.removePlayer(client.playerId);
-
-  const sysMsg: ChatMessage = {
-    id: `sys_${Date.now()}_${Math.random()}`,
-    sender: 'Sistema',
-    text: `${client.playerName} salió de la partida.`,
-    timestamp: Date.now(),
-    system: true,
-  };
-  room.chat = [...room.chat.slice(-39), sysMsg];
-  broadcastToRoom(room, { type: 'chat:message', message: sysMsg });
-
-  if (room.clients.size === 0) {
-    clearInterval(room.timer);
-    rooms.delete(room.code);
+  const pKey = pendingKey(code, client.sessionToken);
+  const existingPending = pendingReconnects.get(pKey);
+  if (existingPending) {
+    clearTimeout(existingPending.timer);
+    pendingReconnects.delete(pKey);
   }
+
+  if (immediate) {
+    finalizeRemovePlayer(room, client.playerId, client.playerName, true);
+    return;
+  }
+
+  // Transient disconnect: keep player hero safe in room for RECONNECT_GRACE_MS
+  room.clients.delete(client.playerId);
+  room.sim.setInput(client.playerId, ZERO_INPUT);
+  if (room.clients.size > 0) {
+    broadcastVoicePeers(room);
+  }
+
+  const timer = setTimeout(() => {
+    pendingReconnects.delete(pKey);
+    const activeRoom = rooms.get(code);
+    if (!activeRoom) return;
+    finalizeRemovePlayer(activeRoom, client.playerId, client.playerName, true);
+  }, RECONNECT_GRACE_MS);
+
+  pendingReconnects.set(pKey, {
+    roomCode: code,
+    playerId: client.playerId,
+    playerName: client.playerName,
+    classId: client.classId,
+    sessionToken: client.sessionToken,
+    voiceMuted: client.voiceMuted,
+    voiceDeafened: client.voiceDeafened,
+    timer,
+  });
 }
 
 function clampAxis(v: unknown): number {
@@ -253,7 +486,7 @@ function getLanUrls(port: number): string[] {
   for (const entries of Object.values(nets)) {
     if (!entries) continue;
     for (const info of entries) {
-      if (info.family === 'IPv4' && !info.internal) {
+      if (info.family === 'IPv4' && !info.internal && !info.address.startsWith('169.254.')) {
         urls.push(`http://${info.address}:${port}`);
       }
     }
@@ -293,6 +526,40 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
     res.json({ rooms: getRoomSummaries() });
   });
 
+  const resolveBuiltApkPath = (): string | null => {
+    const candidates = [
+      path.resolve(process.cwd(), 'release', 'RPG-con-mis-amigos-Android.apk'),
+      path.resolve(process.cwd(), 'release', 'rpg-con-mis-amigos.apk'),
+      path.resolve(process.cwd(), 'android', 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk'),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) ?? null;
+  };
+
+  app.get('/api/apk-info', (_req, res) => {
+    const apkPath = resolveBuiltApkPath();
+    if (!apkPath) {
+      res.json({ available: false, sizeBytes: 0 });
+      return;
+    }
+    const stat = fs.statSync(apkPath);
+    res.json({
+      available: true,
+      filename: 'rpg-con-mis-amigos.apk',
+      sizeBytes: stat.size,
+      downloadUrl: '/api/download-apk',
+    });
+  });
+
+  app.get('/api/download-apk', (_req, res) => {
+    const apkPath = resolveBuiltApkPath();
+    if (!apkPath) {
+      res.status(404).json({ error: 'APK no generado todavía.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.download(apkPath, 'rpg-con-mis-amigos.apk');
+  });
+
   app.post('/api/voice/transcribe', async (req, res) => {
     const ai = createGeminiClient();
     if (!ai) {
@@ -330,7 +597,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
   const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
@@ -473,15 +740,54 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
     });
   });
 
+  const clientByWs = new Map<WebSocket, ConnectedClient>();
+  const heartbeatInterval = setInterval(() => {
+    const now = Date.now();
+    for (const ws of wss.clients) {
+      const c = clientByWs.get(ws);
+      if (c && !c.isAlive && now - c.lastActiveAt > WS_STALE_TIMEOUT_MS) {
+        ws.terminate();
+        continue;
+      }
+      if (c) c.isAlive = false;
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, WS_HEARTBEAT_MS);
+
   wss.on('connection', (ws) => {
     const client: ConnectedClient = {
       ws,
       playerId: `p_${Math.random().toString(36).slice(2, 10)}`,
+      sessionToken: `srv_${Math.random().toString(36).slice(2, 10)}`,
       playerName: 'Aventurero',
+      classId: 'knight',
       roomCode: null,
+      voiceMuted: false,
+      voiceDeafened: false,
+      isAlive: true,
+      lastActiveAt: Date.now(),
+      lastSentChestsLen: -1,
+      lastSentLearnedLen: -1,
+      lastSentCompletedLen: -1,
+      lastSentWaystonesLen: -1,
+      lastSentSnapshotTick: -1,
     };
+    clientByWs.set(ws, client);
+
+    ws.on('pong', () => {
+      client.isAlive = true;
+      client.lastActiveAt = Date.now();
+    });
 
     ws.on('message', (data) => {
+      client.isAlive = true;
+      client.lastActiveAt = Date.now();
       let msg: ClientWsMessage;
       try {
         msg = JSON.parse(data.toString()) as ClientWsMessage;
@@ -501,12 +807,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
           break;
         }
         case 'room:create': {
-          leaveCurrentRoom(client);
+          leaveCurrentRoom(client, true);
           const classId: HeroClassId = VALID_CLASSES.includes(msg.classId) ? msg.classId : 'knight';
+          client.classId = classId;
           client.playerName = sanitizeText(msg.playerName, 16) || 'Héroe';
+          if (typeof msg.sessionToken === 'string' && msg.sessionToken.trim()) {
+            client.sessionToken = sanitizeText(msg.sessionToken, 64) || client.sessionToken;
+          }
           const room = createRoom(msg.roomName, msg.maxPlayers);
           room.clients.set(client.playerId, client);
           client.roomCode = room.code;
+          resetClientSyncCounters(client);
           if (msg.savedHero && typeof msg.savedHero === 'object') {
             room.sim.addSavedPlayer(
               client.playerId,
@@ -521,9 +832,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
             code: room.code,
             roomName: room.name,
             playerId: client.playerId,
-            snapshot: buildFilteredSnapshot(room.sim, null),
+            sessionToken: client.sessionToken,
+            snapshot: buildFilteredSnapshot(room.sim, client.playerId, null, { forceFull: true }),
             chat: room.chat,
           });
+          broadcastVoicePeers(room);
           break;
         }
         case 'room:join': {
@@ -533,47 +846,208 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
             sendMsg(ws, { type: 'room:error', message: `No existe ninguna sala con el código "${code}".` });
             return;
           }
-          if (room.clients.size >= room.maxPlayers) {
+          const incomingToken =
+            typeof msg.sessionToken === 'string' ? sanitizeText(msg.sessionToken, 64) : '';
+          const matchingPending = incomingToken
+            ? pendingReconnects.get(pendingKey(code, incomingToken))
+            : undefined;
+          const matchingActive =
+            !matchingPending && incomingToken
+              ? findRoomClientBySessionToken(room, incomingToken)
+              : undefined;
+          const reusedExistingSlot = Boolean(matchingPending || matchingActive);
+          const occupiedSlots =
+            room.clients.size + countPendingForRoom(code) - (reusedExistingSlot ? 1 : 0);
+          if (occupiedSlots >= room.maxPlayers) {
             sendMsg(ws, { type: 'room:error', message: 'La sala está llena.' });
             return;
           }
-          leaveCurrentRoom(client);
+          leaveCurrentRoom(client, true);
           const classId: HeroClassId = VALID_CLASSES.includes(msg.classId) ? msg.classId : 'knight';
+          client.classId = classId;
           client.playerName = sanitizeText(msg.playerName, 16) || 'Héroe';
+          if (incomingToken) {
+            client.sessionToken = incomingToken;
+          }
+          if (matchingPending) {
+            clearTimeout(matchingPending.timer);
+            pendingReconnects.delete(pendingKey(code, incomingToken));
+            client.playerId = matchingPending.playerId;
+            client.voiceMuted = matchingPending.voiceMuted;
+            client.voiceDeafened = matchingPending.voiceDeafened;
+          } else if (matchingActive && matchingActive !== client) {
+            client.playerId = matchingActive.playerId;
+            client.voiceMuted = matchingActive.voiceMuted;
+            client.voiceDeafened = matchingActive.voiceDeafened;
+            matchingActive.roomCode = null;
+            room.clients.delete(matchingActive.playerId);
+            resetClientSyncCounters(matchingActive);
+            try {
+              matchingActive.ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
           room.clients.set(client.playerId, client);
           client.roomCode = room.code;
-          if (msg.savedHero && typeof msg.savedHero === 'object') {
-            room.sim.addSavedPlayer(
-              client.playerId,
-              { ...msg.savedHero, name: client.playerName, classId },
-              false
-            );
-          } else {
-            room.sim.addPlayer(client.playerId, client.playerName, classId);
+          resetClientSyncCounters(client);
+          const existingPlayer = room.sim.snapshot.players.find((pl) => pl.id === client.playerId);
+          if (!existingPlayer) {
+            if (msg.savedHero && typeof msg.savedHero === 'object') {
+              room.sim.addSavedPlayer(
+                client.playerId,
+                { ...msg.savedHero, name: client.playerName, classId },
+                false
+              );
+            } else {
+              room.sim.addPlayer(client.playerId, client.playerName, classId);
+            }
           }
 
-          const sysMsg: ChatMessage = {
-            id: `sys_${Date.now()}_${Math.random()}`,
-            sender: 'Sistema',
-            text: `${client.playerName} se unió a la sala.`,
-            timestamp: Date.now(),
-            system: true,
-          };
-          room.chat = [...room.chat.slice(-39), sysMsg];
+          if (!reusedExistingSlot) {
+            const sysMsg: ChatMessage = {
+              id: `sys_${Date.now()}_${Math.random()}`,
+              sender: 'Sistema',
+              text: `${client.playerName} se unió a la sala.`,
+              timestamp: Date.now(),
+              system: true,
+            };
+            room.chat = [...room.chat.slice(-39), sysMsg];
+            broadcastToRoom(room, { type: 'chat:message', message: sysMsg });
+          }
 
+          const viewer = room.sim.snapshot.players.find((pl) => pl.id === client.playerId);
           sendMsg(ws, {
             type: 'room:joined',
             code: room.code,
             roomName: room.name,
             playerId: client.playerId,
-            snapshot: buildFilteredSnapshot(room.sim, null),
+            sessionToken: client.sessionToken,
+            rejoined: reusedExistingSlot,
+            snapshot: buildFilteredSnapshot(
+              room.sim,
+              client.playerId,
+              viewer?.activeDungeonId ?? null,
+              { forceFull: true }
+            ),
             chat: room.chat,
           });
-          broadcastToRoom(room, { type: 'chat:message', message: sysMsg });
+          broadcastVoicePeers(room);
+          break;
+        }
+        case 'room:rejoin': {
+          const code = sanitizeText(msg.code, 8).toUpperCase();
+          const room = rooms.get(code);
+          if (!room) {
+            sendMsg(ws, {
+              type: 'room:expired',
+              code,
+              message: `La sala ${code} expiró o fue cerrada.`,
+            });
+            return;
+          }
+          const incomingToken = sanitizeText(msg.sessionToken, 64);
+          if (incomingToken) {
+            client.sessionToken = incomingToken;
+          }
+          const pKey = pendingKey(code, client.sessionToken);
+          const pending = pendingReconnects.get(pKey);
+          const activeMatch = !pending
+            ? findRoomClientBySessionToken(room, client.sessionToken)
+            : undefined;
+          const classId: HeroClassId = VALID_CLASSES.includes(msg.classId) ? msg.classId : 'knight';
+          client.classId = classId;
+          client.playerName =
+            sanitizeText(msg.playerName, 16) ||
+            pending?.playerName ||
+            activeMatch?.playerName ||
+            'Héroe';
+
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingReconnects.delete(pKey);
+            client.playerId = pending.playerId;
+            client.voiceMuted = pending.voiceMuted;
+            client.voiceDeafened = pending.voiceDeafened;
+          } else if (activeMatch && activeMatch !== client) {
+            // Take over half-open socket without triggering close-grace or double slot count
+            client.playerId = activeMatch.playerId;
+            client.voiceMuted = activeMatch.voiceMuted;
+            client.voiceDeafened = activeMatch.voiceDeafened;
+            activeMatch.roomCode = null;
+            room.clients.delete(activeMatch.playerId);
+            resetClientSyncCounters(activeMatch);
+            try {
+              activeMatch.ws.terminate();
+            } catch {
+              // ignore
+            }
+          } else if (!activeMatch) {
+            const occupied = room.clients.size + countPendingForRoom(code);
+            if (occupied >= room.maxPlayers) {
+              sendMsg(ws, {
+                type: 'room:expired',
+                code,
+                message: 'La sala alcanzó el límite de jugadores tras tu desconexión.',
+              });
+              return;
+            }
+          }
+
+          if (client.roomCode && client.roomCode !== code) {
+            leaveCurrentRoom(client, true);
+          }
+
+          // Replace stale socket if same playerId still lingered in room.clients
+          const priorClient = room.clients.get(client.playerId);
+          if (priorClient && priorClient !== client) {
+            priorClient.roomCode = null;
+            resetClientSyncCounters(priorClient);
+            try {
+              priorClient.ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
+
+          room.clients.set(client.playerId, client);
+          client.roomCode = room.code;
+          resetClientSyncCounters(client);
+
+          const existingHero = room.sim.snapshot.players.find((pl) => pl.id === client.playerId);
+          if (!existingHero) {
+            if (msg.savedHero && typeof msg.savedHero === 'object') {
+              room.sim.addSavedPlayer(
+                client.playerId,
+                { ...msg.savedHero, name: client.playerName, classId },
+                false
+              );
+            } else {
+              room.sim.addPlayer(client.playerId, client.playerName, classId);
+            }
+          }
+
+          const viewer = room.sim.snapshot.players.find((pl) => pl.id === client.playerId);
+          sendMsg(ws, {
+            type: 'room:joined',
+            code: room.code,
+            roomName: room.name,
+            playerId: client.playerId,
+            sessionToken: client.sessionToken,
+            rejoined: true,
+            snapshot: buildFilteredSnapshot(
+              room.sim,
+              client.playerId,
+              viewer?.activeDungeonId ?? null,
+              { forceFull: true }
+            ),
+            chat: room.chat,
+          });
+          broadcastVoicePeers(room);
           break;
         }
         case 'room:leave': {
-          leaveCurrentRoom(client);
+          leaveCurrentRoom(client, true);
           break;
         }
         case 'player:input': {
@@ -991,11 +1465,73 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
           broadcastToRoom(room, { type: 'chat:message', message: chatMsg });
           break;
         }
+        case 'rtc:voice_state': {
+          if (!client.roomCode) return;
+          const room = rooms.get(client.roomCode);
+          if (!room) return;
+          client.voiceMuted = Boolean(msg.muted);
+          client.voiceDeafened = Boolean(msg.deafened);
+          broadcastVoicePeers(room);
+          break;
+        }
+        case 'rtc:signal': {
+          if (!client.roomCode) return;
+          const room = rooms.get(client.roomCode);
+          if (!room || typeof msg.targetPlayerId !== 'string' || !msg.signal || typeof msg.signal !== 'object') {
+            return;
+          }
+          const targetId = sanitizeText(msg.targetPlayerId, 32);
+          if (!targetId || targetId === client.playerId) return;
+          const targetClient = room.clients.get(targetId);
+          if (!targetClient) return;
+          const cleanSignal: RtcSignalPayload = {};
+          if (
+            msg.signal.sdp &&
+            typeof msg.signal.sdp === 'object' &&
+            typeof msg.signal.sdp.type === 'string' &&
+            (msg.signal.sdp.sdp === undefined || typeof msg.signal.sdp.sdp === 'string')
+          ) {
+            cleanSignal.sdp = {
+              type: msg.signal.sdp.type.slice(0, 16),
+              sdp: msg.signal.sdp.sdp ? msg.signal.sdp.sdp.slice(0, 32000) : undefined,
+            };
+          }
+          if (
+            msg.signal.candidate &&
+            typeof msg.signal.candidate === 'object' &&
+            typeof msg.signal.candidate.candidate === 'string'
+          ) {
+            cleanSignal.candidate = {
+              candidate: msg.signal.candidate.candidate.slice(0, 1024),
+              sdpMid:
+                typeof msg.signal.candidate.sdpMid === 'string'
+                  ? msg.signal.candidate.sdpMid.slice(0, 64)
+                  : null,
+              sdpMLineIndex:
+                typeof msg.signal.candidate.sdpMLineIndex === 'number' &&
+                Number.isInteger(msg.signal.candidate.sdpMLineIndex)
+                  ? msg.signal.candidate.sdpMLineIndex
+                  : null,
+              usernameFragment:
+                typeof msg.signal.candidate.usernameFragment === 'string'
+                  ? msg.signal.candidate.usernameFragment.slice(0, 64)
+                  : null,
+            };
+          }
+          if (!cleanSignal.sdp && !cleanSignal.candidate) return;
+          sendMsg(targetClient.ws, {
+            type: 'rtc:signal',
+            fromPlayerId: client.playerId,
+            signal: cleanSignal,
+          });
+          break;
+        }
       }
     });
 
     ws.on('close', () => {
-      leaveCurrentRoom(client);
+      clientByWs.delete(ws);
+      leaveCurrentRoom(client, false);
     });
   });
 
@@ -1063,6 +1599,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Emb
     server,
     port: activePort,
     close: async () => {
+      clearInterval(heartbeatInterval);
+      for (const entry of pendingReconnects.values()) {
+        clearTimeout(entry.timer);
+      }
+      pendingReconnects.clear();
       for (const room of rooms.values()) {
         clearInterval(room.timer);
       }

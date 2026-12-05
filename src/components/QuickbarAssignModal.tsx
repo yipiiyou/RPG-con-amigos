@@ -99,12 +99,13 @@ export function QuickbarAssignModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/78 flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/78 flex items-center justify-center p-2 sm:p-4 touch-none"
       onMouseDown={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl h-[min(90vh,760px)] bg-[#0b1018] border-2 border-[#b98942]/70 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden"
+        className="w-full max-w-4xl h-[min(92dvh,760px)] bg-[#0b1018] border-2 border-[#b98942]/70 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -223,7 +224,7 @@ export function QuickbarAssignModal({
         </div>
 
         {/* Source Content */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
+        <div className="flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain p-3 space-y-2.5">
           {sourceTab === 'skills' ? (
             <>
               <div className="relative">

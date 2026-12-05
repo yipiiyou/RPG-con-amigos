@@ -1,8 +1,9 @@
-import { Cloud, FolderOpen, Mic, Play, RefreshCw, Settings, Sparkles, Sword, Users, Wifi, WifiOff, X } from 'lucide-react';
+import { Cloud, Download, FolderOpen, Mic, Monitor, Play, RefreshCw, Settings, Smartphone, Sparkles, Sword, Users, Wifi, WifiOff, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { HERO_CLASSES } from '../shared/classes.ts';
 import type { GameMode, HeroClassId, RoomSummary, SavedGameRecord } from '../shared/types.ts';
-import type { ConnectionStatus } from '../game/onlineClient.ts';
+import { isNativeCapacitor, type ConnectionStatus } from '../game/onlineClient.ts';
+import type { TouchUiPreference } from '../game/uiModeSettings.ts';
 import { PixelSpritePreview } from './PixelSpritePreview.tsx';
 import { StylizedHeroShowcase } from './StylizedHeroShowcase.tsx';
 
@@ -41,6 +42,8 @@ interface LobbyViewProps {
   onRefreshRooms: () => void;
   onOpenOptions: () => void;
   onOpenVoiceTest: () => void;
+  uiPreference: TouchUiPreference;
+  onChangeUiPreference: (pref: TouchUiPreference) => void;
 }
 
 const CLASS_ORDER: HeroClassId[] = ['knight', 'vanguard', 'mage', 'healer'];
@@ -152,10 +155,13 @@ export function LobbyView(props: LobbyViewProps) {
     onRefreshRooms,
     onOpenOptions,
     onOpenVoiceTest,
+    uiPreference,
+    onChangeUiPreference,
   } = props;
 
   const [previewSlot, setPreviewSlot] = useState<0 | 1>(0);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
+  const [apkAvailable, setApkAvailable] = useState(false);
   const [draftServerUrl, setDraftServerUrl] = useState(serverUrl);
 
   useEffect(() => {
@@ -167,12 +173,21 @@ export function LobbyView(props: LobbyViewProps) {
   const inspectedClsMeta = HERO_CLASSES[inspectedClass];
 
   useEffect(() => {
+    if (isNativeCapacitor()) return;
     let cancelled = false;
     fetch('/api/network-info')
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { lanUrls?: string[] } | null) => {
         if (!cancelled && data && Array.isArray(data.lanUrls)) {
           setLanUrls(data.lanUrls);
+        }
+      })
+      .catch(() => {});
+    fetch('/api/apk-info')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { available?: boolean } | null) => {
+        if (!cancelled && data?.available) {
+          setApkAvailable(true);
         }
       })
       .catch(() => {});
@@ -195,7 +210,15 @@ export function LobbyView(props: LobbyViewProps) {
         <div className="absolute bottom-0 right-0 w-72 h-36 bg-gradient-to-tl from-[#060911] from-25% via-[#060911]/92 via-55% to-transparent" />
       </div>
 
-      <div className="relative z-10 max-w-7xl mx-auto px-5 py-6 space-y-6">
+      <div
+        className="relative z-10 max-w-7xl mx-auto px-5 py-6 space-y-6"
+        style={{
+          paddingTop: 'max(1.5rem, env(safe-area-inset-top))',
+          paddingBottom: 'max(1.5rem, env(safe-area-inset-bottom))',
+          paddingLeft: 'max(1.25rem, env(safe-area-inset-left))',
+          paddingRight: 'max(1.25rem, env(safe-area-inset-right))',
+        }}
+      >
         {/* Top Hero Banner */}
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5 pb-5 border-b border-[#b98942]/50">
           <div className="space-y-2 max-w-2xl">
@@ -269,6 +292,48 @@ export function LobbyView(props: LobbyViewProps) {
               <Mic className="w-3.5 h-3.5" />
               <span>Probar Micro</span>
             </button>
+
+            <div
+              className="flex items-center gap-0.5 p-1 bg-[#161b22] border border-[#30363d] rounded-lg"
+              title="Cambiar manualmente controles entre PC y Móvil"
+            >
+              <button
+                type="button"
+                onClick={() => onChangeUiPreference('pc')}
+                className={`flex items-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                  uiPreference === 'pc'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-[#8b949e] hover:text-[#e6edf3]'
+                }`}
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                <span>PC</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeUiPreference('mobile')}
+                className={`flex items-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                  uiPreference === 'mobile'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-[#8b949e] hover:text-[#e6edf3]'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>Móvil</span>
+              </button>
+            </div>
+
+            {apkAvailable && !isNativeCapacitor() && (
+              <a
+                href="/api/download-apk"
+                download="rpg-con-mis-amigos.apk"
+                className="flex items-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer bg-emerald-950/70 border-emerald-500/70 hover:bg-emerald-900/80 text-emerald-200"
+                title="Descargar paquete APK para instalar en celular Android"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-300" />
+                <span>Descargar APK</span>
+              </a>
+            )}
 
             <button
               type="button"
@@ -524,10 +589,10 @@ export function LobbyView(props: LobbyViewProps) {
               <div className="p-3 rounded-lg bg-[#0d1117] border border-[#30363d] space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
                   <span className="font-semibold text-[#c9d1d9]">
-                    Servidor Crossplay (PC ↔ Xbox)
+                    Servidor Crossplay (PC ↔ Móvil ↔ Web)
                   </span>
                   <span className="text-[10.5px] font-mono-num text-[#8b949e]">
-                    Auto en web · o IP:3000 en LAN
+                    Nube por defecto · o IP:3000 en LAN
                   </span>
                 </div>
                 <div className="flex flex-wrap sm:flex-nowrap gap-2">
@@ -593,7 +658,7 @@ export function LobbyView(props: LobbyViewProps) {
                     type="button"
                     disabled={wsStatus !== 'connected'}
                     onClick={onCreateOnlineRoom}
-                    className="w-full py-2 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#0d1117] font-semibold text-sm rounded-lg transition-colors cursor-pointer"
+                    className="w-full min-h-[44px] py-2 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#0d1117] font-semibold text-sm rounded-lg transition-colors cursor-pointer"
                   >
                     Crear Sala Online
                   </button>
@@ -606,15 +671,18 @@ export function LobbyView(props: LobbyViewProps) {
                       type="text"
                       maxLength={6}
                       value={joinCode}
+                      autoCapitalize="characters"
+                      autoCorrect="off"
+                      spellCheck={false}
                       onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                       placeholder="Ej: A7K2M"
-                      className="flex-1 min-w-0 px-3 py-2 text-sm font-mono-num uppercase bg-[#0d1117] border border-[#30363d] rounded-lg text-[#e6edf3] focus:outline-none focus:border-amber-400"
+                      className="flex-1 min-w-0 min-h-[44px] px-3 py-2 text-sm font-mono-num uppercase bg-[#0d1117] border border-[#30363d] rounded-lg text-[#e6edf3] focus:outline-none focus:border-amber-400"
                     />
                     <button
                       type="button"
                       disabled={wsStatus !== 'connected' || !joinCode.trim()}
                       onClick={() => onJoinOnlineRoom(joinCode.trim())}
-                      className="px-4 py-2 bg-[#21262d] hover:bg-[#30363d] disabled:opacity-50 border border-[#30363d] text-sm font-semibold text-[#e6edf3] rounded-lg transition-colors cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 bg-[#21262d] hover:bg-[#30363d] disabled:opacity-50 border border-[#30363d] text-sm font-semibold text-[#e6edf3] rounded-lg transition-colors cursor-pointer"
                     >
                       Unirse
                     </button>

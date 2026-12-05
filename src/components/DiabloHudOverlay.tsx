@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowUp,
   AudioWaveform,
   Backpack,
@@ -21,6 +22,7 @@ import {
   Plus,
   RotateCcw,
   Save,
+  ScrollText,
   Settings,
   Shield,
   Skull,
@@ -38,6 +40,7 @@ import type { RefObject } from 'react';
 import type { CameraViewMode, CrosshairTargetInfo } from '../game/threeRenderer.ts';
 import { WORD_DECAY_MS, type VoiceStatusState } from '../game/voiceCaster.ts';
 import { HERO_CLASSES, POTION_META } from '../shared/classes.ts';
+import type { RecommendedDestination } from '../shared/progression.ts';
 import { getIncantationForMastery, getSkillById } from '../shared/skills.ts';
 import type {
   DeathBag,
@@ -123,7 +126,7 @@ const STATUS_BADGE_META: Record<
   },
 };
 
-export type ActiveDrawerTab = 'grimoire' | 'hero' | 'inventory' | 'online' | null;
+export type ActiveDrawerTab = 'grimoire' | 'hero' | 'inventory' | 'quests' | 'online' | null;
 
 interface DiabloHudOverlayProps {
   mode: GameMode;
@@ -177,6 +180,12 @@ interface DiabloHudOverlayProps {
   onOpenTutorial?: () => void;
   onOpenSaveMenu?: () => void;
   saveToast?: string | null;
+  showFps?: boolean;
+  fpsDisplay?: number;
+  isMobileUi?: boolean;
+  recommendedDest?: RecommendedDestination | null;
+  cameraYaw?: number;
+  regionAlert?: { kind: 'warning' | 'unlock'; text: string } | null;
 }
 
 export function DiabloHudOverlay({
@@ -227,6 +236,12 @@ export function DiabloHudOverlay({
   onOpenTutorial,
   onOpenSaveMenu,
   saveToast,
+  showFps = false,
+  fpsDisplay = 60,
+  isMobileUi = false,
+  recommendedDest = null,
+  cameraYaw = 0,
+  regionAlert = null,
 }: DiabloHudOverlayProps) {
   const cls = HERO_CLASSES[player.classId];
   const hpPct = Math.max(0, Math.min(100, (player.hp / Math.max(1, player.maxHp)) * 100));
@@ -400,16 +415,21 @@ export function DiabloHudOverlay({
             <button
               type="button"
               onMouseDown={stopMouse}
-              onClick={() => onToggleDrawer('grimoire')}
+              onClick={() => onToggleDrawer('inventory')}
               className={`relative p-1.5 rounded border cursor-pointer ${
-                activeDrawer === 'grimoire'
+                activeDrawer === 'inventory'
                   ? 'bg-amber-500 border-amber-300 text-[#0d1117]'
-                  : 'bg-[#111622] border-[#30363d] hover:border-sky-400 text-sky-400'
+                  : 'bg-[#111622] border-[#30363d] hover:border-emerald-400 text-emerald-300'
               }`}
-              title="Grimorio [V]"
-              aria-label="Grimorio"
+              title={`Inventario y Equipo${mode !== 'local' ? ' [I]' : ''}`}
+              aria-label="Inventario y Equipo"
             >
-              <BookOpen className="w-3.5 h-3.5" />
+              <Backpack className="w-3.5 h-3.5" />
+              {player.inventory.length > 0 && (
+                <span className="absolute -top-1 -right-1 px-1 rounded-full bg-[#161b22] border border-[#30363d] text-[#e6edf3] text-[8px] font-mono-num font-bold leading-tight">
+                  {player.inventory.length}
+                </span>
+              )}
             </button>
 
             <button
@@ -435,19 +455,40 @@ export function DiabloHudOverlay({
             <button
               type="button"
               onMouseDown={stopMouse}
-              onClick={() => onToggleDrawer('inventory')}
+              onClick={() => onToggleDrawer('grimoire')}
               className={`relative p-1.5 rounded border cursor-pointer ${
-                activeDrawer === 'inventory'
+                activeDrawer === 'grimoire'
                   ? 'bg-amber-500 border-amber-300 text-[#0d1117]'
-                  : 'bg-[#111622] border-[#30363d] hover:border-emerald-400 text-emerald-300'
+                  : 'bg-[#111622] border-[#30363d] hover:border-sky-400 text-sky-400'
               }`}
-              title={`Inventario y Mochila${mode !== 'local' ? ' [I]' : ''}`}
-              aria-label="Inventario y Mochila"
+              title={`Grimorio de Conjuros y Voz${mode !== 'local' ? ' [K]' : ''}`}
+              aria-label="Grimorio"
             >
-              <Backpack className="w-3.5 h-3.5" />
-              {player.inventory.length > 0 && (
-                <span className="absolute -top-1 -right-1 px-1 rounded-full bg-[#161b22] border border-[#30363d] text-[#e6edf3] text-[8px] font-mono-num font-bold leading-tight">
-                  {player.inventory.length}
+              <BookOpen className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={stopMouse}
+              onClick={() => onToggleDrawer('quests')}
+              className={`relative p-1.5 rounded border cursor-pointer ${
+                activeDrawer === 'quests'
+                  ? 'bg-amber-500 border-amber-300 text-[#0d1117]'
+                  : 'bg-[#111622] border-[#30363d] hover:border-amber-400 text-amber-300'
+              }`}
+              title="Misiones y Gremio [J]"
+              aria-label="Misiones y Gremio"
+            >
+              <ScrollText className="w-3.5 h-3.5" />
+              {player.activeQuests.length > 0 && (
+                <span
+                  className={`absolute -top-1 -right-1 px-1 rounded-full text-[8px] font-mono-num font-bold leading-tight ${
+                    player.activeQuests.some((q) => q.completed)
+                      ? 'bg-emerald-500 text-[#090d14]'
+                      : 'bg-[#161b22] border border-[#30363d] text-amber-300'
+                  }`}
+                >
+                  {player.activeQuests.length}
                 </span>
               )}
             </button>
@@ -570,7 +611,7 @@ export function DiabloHudOverlay({
                 onMouseDown={stopMouse}
                 onClick={onOpenSaveMenu}
                 className="p-1.5 bg-[#111622] border border-[#30363d] hover:border-emerald-400 rounded text-emerald-300 cursor-pointer"
-                title="Guardar y cargar partida [K]"
+                title="Guardar y cargar partida"
                 aria-label="Guardar partida"
               >
                 <Save className="w-3.5 h-3.5" />
@@ -595,7 +636,7 @@ export function DiabloHudOverlay({
               onMouseDown={stopMouse}
               onClick={onOpenOptions}
               className="p-1.5 bg-[#111622] border border-[#30363d] hover:border-amber-400 rounded text-amber-400 cursor-pointer"
-              title="Opciones"
+              title="Opciones y Gráficos [ESC]"
               aria-label="Opciones"
             >
               <Settings className="w-3.5 h-3.5" />
@@ -653,6 +694,67 @@ export function DiabloHudOverlay({
               <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {!activeDungeon && recommendedDest && (() => {
+            const dx = recommendedDest.tx * TILE_SIZE + TILE_SIZE * 0.5 - player.x;
+            const dy = recommendedDest.ty * TILE_SIZE + TILE_SIZE * 0.5 - player.y;
+            const distMeters = Math.round((Math.hypot(dx, dy) / TILE_SIZE) * 2);
+            const fx = -Math.sin(cameraYaw);
+            const fy = -Math.cos(cameraYaw);
+            const rx = Math.cos(cameraYaw);
+            const ry = -Math.sin(cameraYaw);
+            const relAngleDeg =
+              (Math.atan2(dx * rx + dy * ry, dx * fx + dy * fy) * 180) / Math.PI;
+            const worldDeg = (Math.atan2(dx, -dy) * 180) / Math.PI;
+            const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
+            const cardinal = dirs[((Math.round(worldDeg / 45) % 8) + 8) % 8];
+            return (
+              <button
+                type="button"
+                onMouseDown={stopMouse}
+                onClick={onOpenWorldMap}
+                className={`pointer-events-auto flex items-center gap-2 px-2.5 py-1 rounded border text-[10px] shadow cursor-pointer max-w-[350px] ${
+                  recommendedDest.isUnlocked
+                    ? 'bg-[#0b1322]/92 border-sky-400/75 text-sky-100 hover:border-amber-300'
+                    : 'bg-[#171219]/92 border-amber-500/75 text-amber-100 hover:border-amber-300'
+                }`}
+                title={`${recommendedDest.subtitle}: ${recommendedDest.title} (${recommendedDest.levelRange})`}
+              >
+                <span className="w-5 h-5 rounded bg-[#070b12] border border-amber-400/70 flex items-center justify-center shrink-0">
+                  <ArrowUp
+                    className="w-3.5 h-3.5 text-amber-300 transition-transform duration-75"
+                    style={{ transform: `rotate(${relAngleDeg}deg)` }}
+                  />
+                </span>
+                <span className="truncate font-semibold text-[#e6edf3]">
+                  {recommendedDest.title}
+                </span>
+                <span className="font-mono-num text-[9.5px] text-amber-300 shrink-0">
+                  {recommendedDest.levelRange}
+                </span>
+                <span className="font-mono-num text-[9.5px] font-bold text-sky-300 shrink-0">
+                  {distMeters}m {cardinal}
+                </span>
+              </button>
+            );
+          })()}
+
+          {regionAlert && (
+            <div
+              className={`px-3 py-1.5 rounded border-2 text-[11px] font-semibold flex items-center gap-2 shadow-xl max-w-[440px] text-center ${
+                regionAlert.kind === 'warning'
+                  ? 'bg-[#2a0a0d]/95 border-red-500 text-red-100'
+                  : 'bg-[#052418]/95 border-emerald-400 text-emerald-100'
+              }`}
+            >
+              {regionAlert.kind === 'warning' ? (
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              ) : (
+                <Sparkles className="w-4 h-4 text-emerald-300 shrink-0" />
+              )}
+              <span>{regionAlert.text}</span>
+            </div>
+          )}
 
           {saveToast && (
             <div className="px-2.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-400/70 text-[10.5px] font-semibold text-emerald-200 flex items-center gap-1 shadow">
@@ -712,13 +814,40 @@ export function DiabloHudOverlay({
         </div>
 
         {/* Top-Right: Crisp Pixel Minimap inside viewport */}
-        <div className="bg-[#0b111d]/88 border border-[#b98942]/60 rounded p-0.5 shadow-lg shrink-0">
-          <canvas
-            ref={minimapCanvasRef}
-            width={minimapW}
-            height={minimapH}
-            className="block pixelated rounded-sm"
-          />
+        <div className="flex flex-col items-end gap-1 shrink-0">
+          <div className="bg-[#0b111d]/88 border border-[#b98942]/60 rounded p-0.5 shadow-lg">
+            <canvas
+              ref={minimapCanvasRef}
+              width={minimapW}
+              height={minimapH}
+              className="block pixelated rounded-sm"
+            />
+          </div>
+          {!activeDungeon && (
+            <div className="flex items-center gap-2 px-1.5 py-0.5 rounded bg-[#0b111d]/85 border border-[#30363d] text-[9px] text-[#c9d1d9] shadow">
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 inline-block bg-orange-500 border border-yellow-200" />
+                Herrería
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 rotate-45 inline-block bg-emerald-500 border border-yellow-300" />
+                Gremio
+              </span>
+            </div>
+          )}
+          {showFps && (
+            <div
+              className={`px-2 py-0.5 rounded bg-[#0b111d]/90 border border-[#30363d] font-mono-num text-[10px] font-semibold shadow ${
+                fpsDisplay >= 50
+                  ? 'text-emerald-300'
+                  : fpsDisplay >= 30
+                  ? 'text-amber-300'
+                  : 'text-red-300'
+              }`}
+            >
+              FPS: {fpsDisplay}
+            </div>
+          )}
         </div>
       </div>
 
@@ -761,10 +890,7 @@ export function DiabloHudOverlay({
                       : 'text-emerald-300'
                   }`}
                 >
-                  {crosshairTarget.kind === 'npc' ||
-                  crosshairTarget.kind === 'herb' ||
-                  crosshairTarget.kind === 'ground_loot' ||
-                  crosshairTarget.kind === 'death_bag'
+                  {crosshairTarget.kind === 'npc'
                     ? `[G] ${crosshairTarget.label}`
                     : crosshairTarget.label}
                 </div>
@@ -993,7 +1119,9 @@ export function DiabloHudOverlay({
           {/* Compact Diablo Crimson Life Orb + Icon Energy/Stats Plate */}
           <div className="flex items-end gap-1.5">
             <div
-              className="relative w-[72px] h-[72px] sm:w-[82px] sm:h-[82px] rounded-full border-2 border-[#b98942] bg-[#16080b] shadow-[0_0_20px_rgba(220,38,38,0.5),inset_0_0_14px_rgba(0,0,0,0.85)] overflow-hidden flex items-center justify-center"
+              className={`relative rounded-full border-2 border-[#b98942] bg-[#16080b] shadow-[0_0_20px_rgba(220,38,38,0.5),inset_0_0_14px_rgba(0,0,0,0.85)] overflow-hidden flex items-center justify-center shrink-0 ${
+                isMobileUi ? 'w-[54px] h-[54px]' : 'w-[72px] h-[72px] sm:w-[82px] sm:h-[82px]'
+              }`}
               title={`Vida: ${Math.ceil(player.hp)}/${player.maxHp}${player.shield > 0 ? ` · Escudo: +${Math.round(player.shield)}` : ''}`}
             >
               <div
@@ -1033,7 +1161,11 @@ export function DiabloHudOverlay({
               </div>
             </div>
 
-            <div className="bg-[#0b111d]/88 border border-[#b98942]/65 rounded px-2 py-1.5 space-y-1 min-w-[116px] shadow">
+            <div
+              className={`bg-[#0b111d]/88 border border-[#b98942]/65 rounded px-2 py-1 space-y-1 shadow ${
+                isMobileUi ? 'hidden sm:block min-w-[96px]' : 'min-w-[116px]'
+              }`}
+            >
               <div className="flex items-center justify-between gap-1.5 text-[9.5px]">
                 <span className="font-pixel text-amber-300 truncate max-w-[78px]">{player.name}</span>
                 <span className="font-mono-num font-bold text-[#c9d1d9] shrink-0">
@@ -1292,7 +1424,9 @@ export function DiabloHudOverlay({
           )}
 
           <div
-            className="relative w-[72px] h-[72px] sm:w-[82px] sm:h-[82px] rounded-full border-2 border-[#b98942] bg-[#051020] shadow-[0_0_20px_rgba(34,211,238,0.42),inset_0_0_14px_rgba(0,0,0,0.85)] overflow-hidden flex items-center justify-center"
+            className={`relative rounded-full border-2 border-[#b98942] bg-[#051020] shadow-[0_0_20px_rgba(34,211,238,0.42),inset_0_0_14px_rgba(0,0,0,0.85)] overflow-hidden flex items-center justify-center shrink-0 ${
+              isMobileUi ? 'w-[54px] h-[54px]' : 'w-[72px] h-[72px] sm:w-[82px] sm:h-[82px]'
+            }`}
             title={`Maná: ${Math.floor(player.mp)}/${player.maxMp}`}
           >
             <div

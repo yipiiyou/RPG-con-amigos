@@ -1,5 +1,26 @@
-import { AudioWaveform, Eye, Mic, Sliders, UserCheck, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  Activity,
+  AudioWaveform,
+  Eye,
+  Mic,
+  Monitor,
+  Sliders,
+  Smartphone,
+  Sparkles,
+  Sun,
+  Trees,
+  UserCheck,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  type GraphicsPresetId,
+  type GraphicsSettings,
+  getPresetGraphicsSettings,
+} from '../game/graphicsSettings.ts';
 import type { CameraViewMode } from '../game/threeRenderer.ts';
+import type { TouchUiPreference } from '../game/uiModeSettings.ts';
 import type { VoiceDialect } from '../game/voiceCaster.ts';
 
 interface OptionsModalProps {
@@ -14,8 +35,22 @@ interface OptionsModalProps {
   voiceListening?: boolean;
   voiceError?: string | null;
   onOpenVoiceTest?: () => void;
+  graphicsSettings: GraphicsSettings;
+  onChangeGraphicsSettings: (next: GraphicsSettings) => void;
+  uiPreference: TouchUiPreference;
+  onChangeUiPreference: (pref: TouchUiPreference) => void;
   onClose: () => void;
 }
+
+const GRAPHICS_PRESETS: Array<{
+  id: GraphicsPresetId;
+  label: string;
+  sublabel: string;
+}> = [
+  { id: 'low', label: 'Bajo', sublabel: 'Móvil / 256px' },
+  { id: 'medium', label: 'Medio', sublabel: 'Equilibrado' },
+  { id: 'high', label: 'Alto', sublabel: 'Máximo detalle' },
+];
 
 export function OptionsModal({
   audioEnabled,
@@ -29,21 +64,35 @@ export function OptionsModal({
   voiceListening,
   voiceError,
   onOpenVoiceTest,
+  graphicsSettings,
+  onChangeGraphicsSettings,
+  uiPreference,
+  onChangeUiPreference,
   onClose,
 }: OptionsModalProps) {
+  const toggleGraphicsFlag = (
+    key: 'shadows' | 'bloom' | 'particles' | 'vegetation' | 'showFps'
+  ) => {
+    onChangeGraphicsSettings({
+      ...graphicsSettings,
+      [key]: !graphicsSettings[key],
+    });
+  };
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/78 flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/78 flex items-center justify-center p-2 sm:p-4 touch-none"
+      onTouchStart={(e) => e.stopPropagation()}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl max-h-[90vh] bg-[#0b1018] border-2 border-[#b98942]/70 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden"
+        className="w-full max-w-xl max-h-[92dvh] bg-[#0b1018] border-2 border-[#b98942]/70 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-[#30363d] bg-[#101622] shrink-0">
           <div className="flex items-center gap-2">
             <Sliders className="w-4 h-4 text-amber-400" />
-            <h2 className="font-pixel text-sm text-amber-400">Opciones del Juego</h2>
+            <h2 className="font-pixel text-sm text-amber-400">Opciones del Juego [ESC]</h2>
           </div>
           <button
             type="button"
@@ -55,7 +104,178 @@ export function OptionsModal({
           </button>
         </div>
 
-        <div className="p-4 space-y-3 flex-1 min-h-0 overflow-y-auto">
+        <div className="p-3 sm:p-4 space-y-3 flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain">
+          {/* Calidad Gráfica (En Vivo) */}
+          <div className="p-3 bg-[#0d1117] border border-[#30363d] rounded-lg space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#e6edf3]">
+                <Monitor className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Calidad Gráfica</span>
+              </div>
+              <span className="text-[10px] text-emerald-300">Aplicación en vivo</span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              {GRAPHICS_PRESETS.map((preset) => {
+                const active = graphicsSettings.preset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      onChangeGraphicsSettings(
+                        getPresetGraphicsSettings(preset.id, graphicsSettings.showFps)
+                      )
+                    }
+                    className={`px-2 py-1.5 rounded border text-left transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-amber-500 border-amber-300 text-[#0d1117]'
+                        : 'bg-[#161b22] border-[#30363d] text-[#c9d1d9] hover:border-amber-400/70'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold leading-tight">{preset.label}</div>
+                    <div
+                      className={`text-[10px] leading-tight mt-0.5 ${
+                        active ? 'text-[#0d1117]/80' : 'text-[#8b949e]'
+                      }`}
+                    >
+                      {preset.sublabel}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="text-[10.5px] text-[#8b949e] leading-snug">
+              {graphicsSettings.preset === 'low'
+                ? 'Modo ligero: sin sombras ni posprocesado, resolución 0.75x, texturas 256px y 20% partículas.'
+                : graphicsSettings.preset === 'medium'
+                ? 'Modo equilibrado: sombras 1024px, bloom suave, resolución 1.0x y 60% partículas.'
+                : 'Modo máximo: sombras 2048px, bloom + profundidad de campo y 100% vegetación/partículas.'}
+            </p>
+
+            <div className="pt-2 border-t border-[#21262d] grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={() => toggleGraphicsFlag('shadows')}
+                className={`flex items-center justify-between px-2.5 py-1.5 text-[11px] rounded border cursor-pointer transition-colors ${
+                  graphicsSettings.shadows
+                    ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-200'
+                    : 'bg-[#161b22] border-[#30363d] text-[#8b949e]'
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Sun className="w-3 h-3 shrink-0" />
+                  <span>Sombras</span>
+                </span>
+                <span className="font-mono-num text-[10px]">
+                  {graphicsSettings.shadows ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => toggleGraphicsFlag('bloom')}
+                className={`flex items-center justify-between px-2.5 py-1.5 text-[11px] rounded border cursor-pointer transition-colors ${
+                  graphicsSettings.bloom
+                    ? 'bg-sky-950/60 border-sky-500/70 text-sky-200'
+                    : 'bg-[#161b22] border-[#30363d] text-[#8b949e]'
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>Bloom</span>
+                </span>
+                <span className="font-mono-num text-[10px]">
+                  {graphicsSettings.bloom ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => toggleGraphicsFlag('particles')}
+                className={`flex items-center justify-between px-2.5 py-1.5 text-[11px] rounded border cursor-pointer transition-colors ${
+                  graphicsSettings.particles
+                    ? 'bg-amber-950/60 border-amber-500/70 text-amber-200'
+                    : 'bg-[#161b22] border-[#30363d] text-[#8b949e]'
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>Partículas</span>
+                </span>
+                <span className="font-mono-num text-[10px]">
+                  {graphicsSettings.particles ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => toggleGraphicsFlag('vegetation')}
+                className={`flex items-center justify-between px-2.5 py-1.5 text-[11px] rounded border cursor-pointer transition-colors ${
+                  graphicsSettings.vegetation
+                    ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-200'
+                    : 'bg-[#161b22] border-[#30363d] text-[#8b949e]'
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Trees className="w-3 h-3 shrink-0" />
+                  <span>Vegetación</span>
+                </span>
+                <span className="font-mono-num text-[10px]">
+                  {graphicsSettings.vegetation ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => toggleGraphicsFlag('showFps')}
+                className={`flex items-center justify-between px-2.5 py-1.5 text-[11px] rounded border cursor-pointer transition-colors col-span-2 sm:col-span-2 ${
+                  graphicsSettings.showFps
+                    ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-200'
+                    : 'bg-[#161b22] border-[#30363d] text-[#8b949e]'
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Activity className="w-3 h-3 shrink-0" />
+                  <span>Contador de FPS en HUD</span>
+                </span>
+                <span className="font-mono-num text-[10px]">
+                  {graphicsSettings.showFps ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Modo de Interfaz (Móvil / PC) */}
+          <div className="p-3 bg-[#0d1117] border border-[#30363d] rounded-lg flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#e6edf3]">
+                <Smartphone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Controles e Interfaz (Móvil / PC)</span>
+              </div>
+              <p className="text-[11px] text-[#8b949e] mt-0.5 leading-snug">
+                Elige manualmente entre controles de PC (teclado y ratón) o controles táctiles de Móvil.
+              </p>
+            </div>
+            <div className="flex rounded border border-[#30363d] bg-[#161b22] p-0.5 shrink-0">
+              {(['pc', 'mobile'] as TouchUiPreference[]).map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => onChangeUiPreference(opt)}
+                  className={`px-3 py-1 text-[11px] font-semibold rounded cursor-pointer transition-colors ${
+                    uiPreference === opt
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-[#8b949e] hover:text-[#e6edf3]'
+                  }`}
+                >
+                  {opt === 'mobile' ? 'Móvil' : 'PC'}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Camera Perspective Selector */}
           <div className="p-3 bg-[#0d1117] border border-[#30363d] rounded-lg flex items-center justify-between gap-3">
             <div className="min-w-0">

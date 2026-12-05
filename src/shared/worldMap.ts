@@ -204,10 +204,10 @@ export const SAFE_CITIES: SafeCityInfo[] = [
     name: 'Aldea del Alba',
     region: 'Praderas del Alba',
     levelRange: 'Zona Segura · Nv. 1',
-    x0: 351,
-    y0: 2851,
-    x1: 409,
-    y1: 2909,
+    x0: 348,
+    y0: 2848,
+    x1: 412,
+    y1: 2912,
     centerTx: 380,
     centerTy: 2880,
     waystoneId: 'ws_town',
@@ -221,10 +221,10 @@ export const SAFE_CITIES: SafeCityInfo[] = [
     name: 'Villa de Bruma Verde',
     region: 'Bosque Élfico Susurrante',
     levelRange: 'Zona Segura · Nv. 20 – 100',
-    x0: 1232,
-    y0: 2532,
-    x1: 1288,
-    y1: 2588,
+    x0: 1228,
+    y0: 2528,
+    x1: 1292,
+    y1: 2592,
     centerTx: 1260,
     centerTy: 2560,
     waystoneId: 'ws_forest',
@@ -238,10 +238,10 @@ export const SAFE_CITIES: SafeCityInfo[] = [
     name: 'Bastión de Ceniza',
     region: 'Lagos Espejo y Cascadas',
     levelRange: 'Zona Segura · Nv. 100 – 250',
-    x0: 992,
-    y0: 1052,
-    x1: 1048,
-    y1: 1108,
+    x0: 988,
+    y0: 1048,
+    x1: 1052,
+    y1: 1112,
     centerTx: 1020,
     centerTy: 1080,
     waystoneId: 'ws_ashen',
@@ -255,10 +255,10 @@ export const SAFE_CITIES: SafeCityInfo[] = [
     name: 'Ciudadela del Crepúsculo',
     region: 'Cañón del Viento y Ruinas',
     levelRange: 'Zona Segura · Nv. 250 – 500',
-    x0: 2290,
-    y0: 2290,
-    x1: 2350,
-    y1: 2350,
+    x0: 2288,
+    y0: 2288,
+    x1: 2352,
+    y1: 2352,
     centerTx: 2320,
     centerTy: 2320,
     waystoneId: 'ws_ruins',
@@ -272,10 +272,10 @@ export const SAFE_CITIES: SafeCityInfo[] = [
     name: 'Puerto Escarcha',
     region: 'Tundra Helada y Picos',
     levelRange: 'Zona Segura · Nv. 850 – 1250',
-    x0: 2830,
-    y0: 790,
-    x1: 2890,
-    y1: 850,
+    x0: 2828,
+    y0: 788,
+    x1: 2892,
+    y1: 852,
     centerTx: 2860,
     centerTy: 820,
     waystoneId: 'ws_tundra',
@@ -289,10 +289,10 @@ export const SAFE_CITIES: SafeCityInfo[] = [
     name: 'Fuerte Carmesí',
     region: 'Cordillera Volcánica',
     levelRange: 'Zona Segura · Nv. 1250 – 1700',
-    x0: 3931,
-    y0: 2151,
-    x1: 3989,
-    y1: 2209,
+    x0: 3928,
+    y0: 2148,
+    x1: 3992,
+    y1: 2212,
     centerTx: 3960,
     centerTy: 2180,
     waystoneId: 'ws_crimson',
@@ -306,10 +306,10 @@ export const SAFE_CITIES: SafeCityInfo[] = [
     name: 'Campamento del Umbral',
     region: 'Abismo Carmesí y Umbral',
     levelRange: 'Zona Segura · Nv. 1700 – 1950',
-    x0: 4351,
-    y0: 851,
-    x1: 4409,
-    y1: 909,
+    x0: 4348,
+    y0: 848,
+    x1: 4412,
+    y1: 912,
     centerTx: 4380,
     centerTy: 880,
     waystoneId: 'ws_citadel',
@@ -368,49 +368,51 @@ export const WORLD_BUILDINGS: WorldBuilding[] = SAFE_CITIES.flatMap((city) => {
   const cx = city.centerTx;
   const cy = city.centerTy;
   const isStarter = city.id === 'city_alba';
+  const guildRoof =
+    city.id === 'city_ceniza' || city.id === 'city_escarcha' ? '#b91c1c' : '#1d4ed8';
   return [
     {
       id: `${city.id}_inn`,
       name: city.innName,
       kind: 'inn',
-      tx: cx - 18,
-      ty: cy - 17,
+      tx: cx - 20,
+      ty: cy - 18,
       w: 11,
       h: 8,
       roofColor: th.roof1,
       roofTrim: th.trim1,
       wallColor: th.wall,
-      doorTx: cx - 13,
-      doorTy: cy - 10,
+      doorTx: cx - 15,
+      doorTy: cy - 11,
       doorSide: 'south',
     },
     {
       id: `${city.id}_market`,
       name: isStarter ? 'Casa de Cambio' : 'Mercado y Cambio',
       kind: 'market',
-      tx: cx + 7,
-      ty: cy - 17,
-      w: 11,
+      tx: cx + 4,
+      ty: cy - 18,
+      w: 10,
       h: 8,
       roofColor: '#92400e',
       roofTrim: '#fde047',
       wallColor: th.wall,
-      doorTx: cx + 12,
-      doorTy: cy - 10,
+      doorTx: cx + 9,
+      doorTy: cy - 11,
       doorSide: 'south',
     },
     {
       id: `${city.id}_guild`,
-      name: isStarter ? 'Armería y Gremio' : 'Forja y Armería',
+      name: isStarter ? 'Herrería de Alba' : 'Herrería y Forja',
       kind: 'guild',
-      tx: cx - 18,
+      tx: cx - 20,
       ty: cy + 9,
       w: 11,
       h: 8,
-      roofColor: th.roof2,
+      roofColor: isStarter ? '#7c2d12' : th.roof2,
       roofTrim: th.trim2,
       wallColor: th.wall,
-      doorTx: cx - 13,
+      doorTx: cx - 15,
       doorTy: cy + 9,
       doorSide: 'north',
     },
@@ -418,30 +420,32 @@ export const WORLD_BUILDINGS: WorldBuilding[] = SAFE_CITIES.flatMap((city) => {
       id: `${city.id}_sanctum`,
       name: isStarter ? 'Academia Arcana' : 'Santuario Arcano',
       kind: 'sanctum',
-      tx: cx + 7,
+      tx: cx + 6,
       ty: cy + 9,
       w: 11,
       h: 8,
       roofColor: '#047857',
       roofTrim: '#a7f3d0',
       wallColor: th.wall,
-      doorTx: cx + 12,
+      doorTx: cx + 11,
       doorTy: cy + 9,
       doorSide: 'north',
     },
     {
       id: `${city.id}_guild_hall`,
-      name: isStarter ? 'Gremio de Aventureros' : `Gremio · ${city.name.split(' ').slice(-1)[0]}`,
+      name: isStarter
+        ? 'Gremio de Aventureros'
+        : `Gremio de Aventureros · ${city.name.split(' ').slice(-1)[0]}`,
       kind: 'guild_hall',
-      tx: cx + 19,
-      ty: cy - 17,
-      w: 8,
-      h: 8,
-      roofColor: '#065f46',
-      roofTrim: '#fde047',
+      tx: cx + 18,
+      ty: cy - 19,
+      w: 11,
+      h: 9,
+      roofColor: guildRoof,
+      roofTrim: '#fbbf24',
       wallColor: th.wall,
       doorTx: cx + 23,
-      doorTy: cy - 10,
+      doorTy: cy - 11,
       doorSide: 'south',
     },
   ];
@@ -718,6 +722,102 @@ export function getDetailedBiomeAt(tx: number, ty: number): DetailedBiomeId {
   return bestId;
 }
 
+function srgbToLinearChannel(c: number): number {
+  return c < 0.04045 ? c * 0.0773993808 : Math.pow(c * 0.9478672986 + 0.0521327014, 2.4);
+}
+
+function writeLinearColorFromTerrainFields(
+  fx: number,
+  fy: number,
+  elev: number,
+  bMeadows: number,
+  bForest: number,
+  bLakes: number,
+  bCanyon: number,
+  bCrystals: number,
+  bTundra: number,
+  bVolcanic: number,
+  bAbyss: number,
+  roadProx: number,
+  inSafeCity: boolean,
+  outRgb: [number, number, number]
+): void {
+  // 1. Coastal sandy beach transition near ocean water line (authored in sRGB, converted to linear)
+  if (elev < OCEAN_WATER_Y + 0.52) {
+    const t = clamp01((elev - (OCEAN_WATER_Y - 0.35)) / 0.87);
+    const sr = 0.14 + (0.78 - 0.14) * t;
+    const sg = 0.28 + (0.68 - 0.28) * t;
+    const sb = 0.32 + (0.44 - 0.32) * t;
+    outRgb[0] = srgbToLinearChannel(sr);
+    outRgb[1] = srgbToLinearChannel(sg);
+    outRgb[2] = srgbToLinearChannel(sb);
+    return;
+  }
+
+  let r =
+    bMeadows * 0.24 +
+    bForest * 0.14 +
+    bLakes * 0.20 +
+    bCanyon * 0.66 +
+    bCrystals * 0.26 +
+    bTundra * 0.76 +
+    bVolcanic * 0.22 +
+    bAbyss * 0.18;
+  let g =
+    bMeadows * 0.58 +
+    bForest * 0.41 +
+    bLakes * 0.54 +
+    bCanyon * 0.40 +
+    bCrystals * 0.20 +
+    bTundra * 0.84 +
+    bVolcanic * 0.14 +
+    bAbyss * 0.09;
+  let b =
+    bMeadows * 0.21 +
+    bForest * 0.19 +
+    bLakes * 0.32 +
+    bCanyon * 0.24 +
+    bCrystals * 0.44 +
+    bTundra * 0.93 +
+    bVolcanic * 0.13 +
+    bAbyss * 0.16;
+
+  // High snowy alpine highlights on tall peaks
+  if (elev > 7.5 && bVolcanic + bAbyss < 0.45) {
+    const snowT = Math.min(0.82, Math.max(0, (elev - 7.5) / 5.0));
+    r += (0.84 - r) * snowT;
+    g += (0.90 - g) * snowT;
+    b += (0.96 - b) * snowT;
+  }
+
+  // Volcanic crater glowing ember rim
+  for (let i = 0; i < VOLCANO_CRATERS.length; i++) {
+    const vc = VOLCANO_CRATERS[i];
+    const maxR = vc.innerR * 1.08;
+    const dx = fx - vc.cx;
+    const dy = fy - vc.cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < maxR * maxR) {
+      const glow = clamp01(1 - Math.sqrt(d2) / maxR);
+      r += (0.86 - r) * (glow * 0.8);
+      g += (0.26 - g) * (glow * 0.75);
+      b += (0.06 - b) * (glow * 0.8);
+    }
+  }
+
+  // Warm cobble/dirt roads & Safe City stone plazas
+  if (roadProx > 0.76 || inSafeCity) {
+    const rt = inSafeCity ? 0.65 : Math.min(0.82, Math.max(0, (roadProx - 0.76) * 4.2));
+    r += (0.50 - r) * rt;
+    g += (0.42 - g) * rt;
+    b += (0.31 - b) * rt;
+  }
+
+  outRgb[0] = srgbToLinearChannel(r);
+  outRgb[1] = srgbToLinearChannel(g);
+  outRgb[2] = srgbToLinearChannel(b);
+}
+
 // Fast inline terrain relief (in 3D world units) from 3D world coords (x, z)
 // Remember: 1 tile = 2.0 3D units -> fx = x * 0.5, fy = z * 0.5
 export function getTerrainHeight(x: number, z: number): number {
@@ -729,9 +829,10 @@ export function getTerrainHeight(x: number, z: number): number {
     const c = DEMON_KING_CITADEL_BOUNDS;
     const dx = Math.max(0, c.x0 - fx, fx - c.x1);
     const dy = Math.max(0, c.y0 - fy, fy - c.y1);
-    const d = Math.hypot(dx, dy);
-    if (d <= 4) return c.plateauY;
-    if (d < 36) {
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= 16) return c.plateauY;
+    if (d2 < 1296) {
+      const d = Math.sqrt(d2);
       const blend = 1 - smoothstep01(4, 36, d);
       const naturalH = computeNaturalTerrainHeight(fx, fy);
       return naturalH + (c.plateauY - naturalH) * blend;
@@ -743,10 +844,11 @@ export function getTerrainHeight(x: number, z: number): number {
     const c = SAFE_CITIES[i];
     const dx = Math.max(0, c.x0 - fx, fx - c.x1);
     const dy = Math.max(0, c.y0 - fy, fy - c.y1);
-    const d = Math.hypot(dx, dy);
-    const baseY = CITY_BASE_ELEVATION[c.id] ?? 0.5;
-    if (d <= 5) return baseY;
-    if (d < 26) {
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= 25) return CITY_BASE_ELEVATION[c.id] ?? 0.5;
+    if (d2 < 676) {
+      const baseY = CITY_BASE_ELEVATION[c.id] ?? 0.5;
+      const d = Math.sqrt(d2);
       const blend = 1 - smoothstep01(5, 26, d);
       const naturalH = computeNaturalTerrainHeight(fx, fy);
       return naturalH + (baseY - naturalH) * blend;
@@ -756,19 +858,58 @@ export function getTerrainHeight(x: number, z: number): number {
   return computeNaturalTerrainHeight(fx, fy);
 }
 
-function computeNaturalTerrainHeight(fx: number, fy: number): number {
-  // Coastline / continent height envelope
-  const landMask = getLandMaskAtTile(fx, fy);
-  const roadProx = getRoadProximityAtTile(fx, fy);
-  // Roads gently lift any coastal crossing slightly above ocean so bridges & roads stay continuous
-  const effectiveLand = Math.max(landMask, roadProx * 0.24);
+/**
+ * Computes terrain height AND linear-space PBR vertex color in a single pass,
+ * avoiding duplicate biome weights, road proximity, crater, and safe-city queries.
+ */
+export function sampleTerrainHeightAndLinearRgb(
+  x: number,
+  z: number,
+  outRgb: [number, number, number]
+): number {
+  const fx = x * 0.5;
+  const fy = z * 0.5;
 
-  if (effectiveLand <= 0.02) {
-    // Ocean floor bathymetry
-    return -3.4 + effectiveLand * 40;
+  let plateauBlend = 0;
+  let plateauTargetY = 0;
+  let inSafeCity = false;
+
+  {
+    const c = DEMON_KING_CITADEL_BOUNDS;
+    const dx = Math.max(0, c.x0 - fx, fx - c.x1);
+    const dy = Math.max(0, c.y0 - fy, fy - c.y1);
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= 16) {
+      plateauBlend = 1;
+      plateauTargetY = c.plateauY;
+    } else if (d2 < 1296) {
+      plateauBlend = 1 - smoothstep01(4, 36, Math.sqrt(d2));
+      plateauTargetY = c.plateauY;
+    }
   }
 
-  // Compute scalar biome weights inline (no allocations)
+  const itx = Math.floor(fx);
+  const ity = Math.floor(fy);
+  for (let i = 0; i < SAFE_CITIES.length; i++) {
+    const c = SAFE_CITIES[i];
+    if (itx >= c.x0 && itx <= c.x1 && ity >= c.y0 && ity <= c.y1) {
+      inSafeCity = true;
+    }
+    if (plateauBlend < 1) {
+      const dx = Math.max(0, c.x0 - fx, fx - c.x1);
+      const dy = Math.max(0, c.y0 - fy, fy - c.y1);
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= 25) {
+        plateauBlend = 1;
+        plateauTargetY = CITY_BASE_ELEVATION[c.id] ?? 0.5;
+      } else if (d2 < 676 && plateauBlend === 0) {
+        plateauBlend = 1 - smoothstep01(5, 26, Math.sqrt(d2));
+        plateauTargetY = CITY_BASE_ELEVATION[c.id] ?? 0.5;
+      }
+    }
+  }
+
+  // Compute scalar biome weights once
   const warpX = (valueNoise2D(fx * 0.0042 + 3.1, fy * 0.0042 + 8.7) - 0.5) * 190;
   const warpY = (valueNoise2D(fx * 0.0042 + 19.4, fy * 0.0042 + 2.3) - 0.5) * 190;
   const wx = fx + warpX;
@@ -793,6 +934,152 @@ function computeNaturalTerrainHeight(fx: number, fy: number): number {
   const bVolcanic = w6 * invSum;
   const bAbyss = w7 * invSum;
 
+  const roadProx = getRoadProximityAtTile(fx, fy);
+
+  if (plateauBlend >= 1) {
+    writeLinearColorFromTerrainFields(
+      fx,
+      fy,
+      plateauTargetY,
+      bMeadows,
+      bForest,
+      bLakes,
+      bCanyon,
+      bCrystals,
+      bTundra,
+      bVolcanic,
+      bAbyss,
+      roadProx,
+      inSafeCity,
+      outRgb
+    );
+    return plateauTargetY;
+  }
+
+  const naturalH = computeNaturalTerrainHeightWithFields(
+    fx,
+    fy,
+    roadProx,
+    bMeadows,
+    bForest,
+    bLakes,
+    bCanyon,
+    bCrystals,
+    bTundra,
+    bVolcanic,
+    bAbyss
+  );
+  const elev = plateauBlend > 0 ? naturalH + (plateauTargetY - naturalH) * plateauBlend : naturalH;
+
+  writeLinearColorFromTerrainFields(
+    fx,
+    fy,
+    elev,
+    bMeadows,
+    bForest,
+    bLakes,
+    bCanyon,
+    bCrystals,
+    bTundra,
+    bVolcanic,
+    bAbyss,
+    roadProx,
+    inSafeCity,
+    outRgb
+  );
+  return elev;
+}
+
+function computeNaturalTerrainHeight(fx: number, fy: number): number {
+  const landMask = getLandMaskAtTile(fx, fy);
+  const roadProx = getRoadProximityAtTile(fx, fy);
+  const effectiveLand = Math.max(landMask, roadProx * 0.24);
+
+  if (effectiveLand <= 0.02) {
+    return -3.4 + effectiveLand * 40;
+  }
+
+  const warpX = (valueNoise2D(fx * 0.0042 + 3.1, fy * 0.0042 + 8.7) - 0.5) * 190;
+  const warpY = (valueNoise2D(fx * 0.0042 + 19.4, fy * 0.0042 + 2.3) - 0.5) * 190;
+  const wx = fx + warpX;
+  const wy = fy + warpY;
+
+  const w0 = Math.exp(-(((wx - 440) * (wx - 440) + (wy - 2860) * (wy - 2860)) / (2 * 520 * 520)));
+  const w1 = Math.exp(-(((wx - 1280) * (wx - 1280) + (wy - 2540) * (wy - 2540)) / (2 * 560 * 560)));
+  const w2 = Math.exp(-(((wx - 1040) * (wx - 1040) + (wy - 1180) * (wy - 1180)) / (2 * 540 * 540)));
+  const w3 = Math.exp(-(((wx - 2280) * (wx - 2280) + (wy - 2340) * (wy - 2340)) / (2 * 560 * 560)));
+  const w4 = Math.exp(-(((wx - 2660) * (wx - 2660) + (wy - 1580) * (wy - 1580)) / (2 * 500 * 500)));
+  const w5 = Math.exp(-(((wx - 2880) * (wx - 2880) + (wy - 780) * (wy - 780)) / (2 * 590 * 590)));
+  const w6 = Math.exp(-(((wx - 3940) * (wx - 3940) + (wy - 2140) * (wy - 2140)) / (2 * 620 * 620)));
+  const w7 = Math.exp(-(((wx - 4580) * (wx - 4580) + (wy - 740) * (wy - 740)) / (2 * 580 * 580)));
+  const invSum = 1 / (w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + 1e-6);
+
+  return finishNaturalTerrainHeight(
+    fx,
+    fy,
+    effectiveLand,
+    roadProx,
+    w0 * invSum,
+    w1 * invSum,
+    w2 * invSum,
+    w3 * invSum,
+    w4 * invSum,
+    w5 * invSum,
+    w6 * invSum,
+    w7 * invSum
+  );
+}
+
+function computeNaturalTerrainHeightWithFields(
+  fx: number,
+  fy: number,
+  roadProx: number,
+  bMeadows: number,
+  bForest: number,
+  bLakes: number,
+  bCanyon: number,
+  bCrystals: number,
+  bTundra: number,
+  bVolcanic: number,
+  bAbyss: number
+): number {
+  const landMask = getLandMaskAtTile(fx, fy);
+  const effectiveLand = Math.max(landMask, roadProx * 0.24);
+
+  if (effectiveLand <= 0.02) {
+    return -3.4 + effectiveLand * 40;
+  }
+
+  return finishNaturalTerrainHeight(
+    fx,
+    fy,
+    effectiveLand,
+    roadProx,
+    bMeadows,
+    bForest,
+    bLakes,
+    bCanyon,
+    bCrystals,
+    bTundra,
+    bVolcanic,
+    bAbyss
+  );
+}
+
+function finishNaturalTerrainHeight(
+  fx: number,
+  fy: number,
+  effectiveLand: number,
+  roadProx: number,
+  bMeadows: number,
+  bForest: number,
+  bLakes: number,
+  bCanyon: number,
+  bCrystals: number,
+  bTundra: number,
+  bVolcanic: number,
+  bAbyss: number
+): number {
   const rollN = fbm2D(fx * 0.011 + 5.2, fy * 0.011 + 1.9, 4);
   const fineN = valueNoise2D(fx * 0.055, fy * 0.055) * 0.45;
   const ridgeN = ridgedFbm2D(fx * 0.0085 + 41.3, fy * 0.0085 + 12.6, 3);
@@ -828,9 +1115,13 @@ function computeNaturalTerrainHeight(fx: number, fy: number): number {
 
   // Sculpt Mirror Lakes & Waterfall cliff basin (Biome 3)
   {
-    const dUpper = Math.hypot(fx - MIRROR_LAKE_UPPER.cx, fy - MIRROR_LAKE_UPPER.cy);
-    if (dUpper < MIRROR_LAKE_UPPER.radius + 32) {
-      const m = 1 - smoothstep01(MIRROR_LAKE_UPPER.radius - 10, MIRROR_LAKE_UPPER.radius + 32, dUpper);
+    const maxUpperR = MIRROR_LAKE_UPPER.radius + 32;
+    const udx = fx - MIRROR_LAKE_UPPER.cx;
+    const udy = fy - MIRROR_LAKE_UPPER.cy;
+    const uD2 = udx * udx + udy * udy;
+    if (uD2 < maxUpperR * maxUpperR) {
+      const dUpper = Math.sqrt(uD2);
+      const m = 1 - smoothstep01(MIRROR_LAKE_UPPER.radius - 10, maxUpperR, dUpper);
       const targetUpper =
         dUpper < MIRROR_LAKE_UPPER.radius
           ? MIRROR_LAKE_UPPER.bedY + (dUpper / MIRROR_LAKE_UPPER.radius) * 0.45
@@ -838,9 +1129,13 @@ function computeNaturalTerrainHeight(fx: number, fy: number): number {
       h = h + (targetUpper - h) * m;
     }
 
-    const dLower = Math.hypot(fx - MIRROR_LAKE_LOWER.cx, fy - MIRROR_LAKE_LOWER.cy);
-    if (dLower < MIRROR_LAKE_LOWER.radius + 36) {
-      const m = 1 - smoothstep01(MIRROR_LAKE_LOWER.radius - 12, MIRROR_LAKE_LOWER.radius + 36, dLower);
+    const maxLowerR = MIRROR_LAKE_LOWER.radius + 36;
+    const ldx = fx - MIRROR_LAKE_LOWER.cx;
+    const ldy = fy - MIRROR_LAKE_LOWER.cy;
+    const lD2 = ldx * ldx + ldy * ldy;
+    if (lD2 < maxLowerR * maxLowerR) {
+      const dLower = Math.sqrt(lD2);
+      const m = 1 - smoothstep01(MIRROR_LAKE_LOWER.radius - 12, maxLowerR, dLower);
       const targetLower =
         dLower < MIRROR_LAKE_LOWER.radius
           ? MIRROR_LAKE_LOWER.bedY + (dLower / MIRROR_LAKE_LOWER.radius) * 0.55
@@ -852,9 +1147,13 @@ function computeNaturalTerrainHeight(fx: number, fy: number): number {
   // Sculpt Tundra Frozen Mirror Lakes (Biome 6)
   for (let i = 0; i < TUNDRA_FROZEN_LAKES.length; i++) {
     const fl = TUNDRA_FROZEN_LAKES[i];
-    const d = Math.hypot(fx - fl.cx, fy - fl.cy);
-    if (d < fl.r + 24) {
-      const m = 1 - smoothstep01(fl.r - 4, fl.r + 24, d);
+    const maxR = fl.r + 24;
+    const dx = fx - fl.cx;
+    const dy = fy - fl.cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < maxR * maxR) {
+      const d = Math.sqrt(d2);
+      const m = 1 - smoothstep01(fl.r - 4, maxR, d);
       const target = d < fl.r ? fl.y : fl.y + 0.35;
       h = h + (target - h) * m;
     }
@@ -863,16 +1162,18 @@ function computeNaturalTerrainHeight(fx: number, fy: number): number {
   // Sculpt Iconic Volcanic Cones & Smoking Calderas (Biome 7)
   for (let i = 0; i < VOLCANO_CRATERS.length; i++) {
     const v = VOLCANO_CRATERS[i];
-    const d = Math.hypot(fx - v.cx, fy - v.cy);
-    if (d < v.outerR) {
+    const dx = fx - v.cx;
+    const dy = fy - v.cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < v.outerR * v.outerR) {
+      const d = Math.sqrt(d2);
       if (d <= v.innerR) {
         const rimT = smoothstep01(v.innerR * 0.55, v.innerR, d);
         const craterH = v.lavaY - 0.6 + rimT * (v.peakY - v.lavaY + 0.6);
         h = Math.max(h, craterH);
       } else {
         const slopeT = 1 - smoothstep01(v.innerR, v.outerR, d);
-        const coneH = h + slopeT * slopeT * (v.peakY - h * 0.4);
-        h = coneH;
+        h = h + slopeT * slopeT * (v.peakY - h * 0.4);
       }
     }
   }
@@ -880,11 +1181,9 @@ function computeNaturalTerrainHeight(fx: number, fy: number): number {
   // Smooth Waystone pads slightly so stone plinths sit cleanly on terrain
   for (let i = 0; i < WORLD_WAYSTONES.length; i++) {
     const ws = WORLD_WAYSTONES[i];
-    const d = Math.hypot(fx - (ws.tx + 0.5), fy - (ws.ty + 0.5));
-    if (d < 10) {
-      const centerH = h;
-      if (d < 4) return centerH;
-    }
+    const dx = fx - (ws.tx + 0.5);
+    const dy = fy - (ws.ty + 0.5);
+    if (dx * dx + dy * dy < 16) return h;
   }
 
   // Smooth coastal transition down to ocean water line & beach slope
@@ -1113,7 +1412,7 @@ export function findDungeonSpawnSpot(
           break;
         }
         const t = map.tiles[py * map.width + px];
-        if (isTileSolid(t) || t === TILE_CRATE || t === TILE_CHEST) {
+        if (isTileSolid(t) || t === TILE_CHEST) {
           blocked = true;
           break;
         }
@@ -1564,7 +1863,7 @@ export function createWorldMap(): GeneratedWorld {
     setTile(city.shrineTx, city.shrineTy, TILE_SHRINE);
   }
 
-  // Stamp real ENTERABLE 3D shop & guild buildings
+  // Stamp real ENTERABLE 3D shop, blacksmith & Adventurers Guild buildings
   for (const b of WORLD_BUILDINGS) {
     fillRect(b.tx + 1, b.ty + 1, b.tx + b.w - 2, b.ty + b.h - 2, TILE_PATH);
     fillRect(b.tx, b.ty, b.tx + b.w - 1, b.ty, TILE_WALL);
@@ -1573,7 +1872,8 @@ export function createWorldMap(): GeneratedWorld {
     fillRect(b.tx + b.w - 1, b.ty, b.tx + b.w - 1, b.ty + b.h - 1, TILE_WALL);
     fillRect(b.doorTx - 1, b.doorTy, b.doorTx + 1, b.doorTy, TILE_PATH);
     if (b.doorSide === 'south') {
-      fillRect(b.doorTx - 1, b.doorTy + 1, b.doorTx + 1, b.doorTy + 7, TILE_PATH);
+      const plazaHalf = b.kind === 'guild_hall' ? 3 : 1;
+      fillRect(b.doorTx - plazaHalf, b.doorTy + 1, b.doorTx + plazaHalf, b.doorTy + 9, TILE_PATH);
     } else {
       fillRect(b.doorTx - 1, b.doorTy - 7, b.doorTx + 1, b.doorTy - 1, TILE_PATH);
     }
@@ -1599,20 +1899,9 @@ export function createWorldMap(): GeneratedWorld {
     setTile(ws.tx, ws.ty, TILE_WAYSTONE);
   }
 
-  // 8. Breakable Destructibles (~2400) & Treasure Chests (~110) across the 3x world
+  // 8. Treasure Chests (~110) across the 3x world (Destructibles removed)
   const crateKeys: string[] = [];
   const chestKeys: string[] = [];
-
-  for (let i = 0; i < 6500 && crateKeys.length < 2400; i++) {
-    const x = Math.floor(rng() * (MAP_WIDTH - 160)) + 80;
-    const y = Math.floor(rng() * (MAP_HEIGHT - 160)) + 80;
-    if (isInTown(x, y)) continue;
-    const t = getTile(x, y);
-    if (t !== TILE_GRASS && t !== TILE_RUIN && t !== TILE_FROST && t !== TILE_VOLCANIC) continue;
-    if (WORLD_WAYSTONES.some((ws) => Math.hypot(ws.tx - x, ws.ty - y) < 10)) continue;
-    setTile(x, y, TILE_CRATE);
-    crateKeys.push(`${x},${y}`);
-  }
 
   for (let i = 0; i < 550 && chestKeys.length < 110; i++) {
     const x = Math.floor(rng() * (MAP_WIDTH - 180)) + 90;
@@ -1652,7 +1941,7 @@ export function createWorldMap(): GeneratedWorld {
         continue;
       }
       const tile = getTile(tx, ty);
-      if (isTileSolid(tile) || tile === TILE_CRATE || tile === TILE_CHEST) continue;
+      if (isTileSolid(tile) || tile === TILE_CHEST) continue;
       const type = types[added % types.length];
       const level = Math.round(minLv + rng() * (maxLv - minLv));
       spawns.push({ type, tx, ty, level });
@@ -1682,7 +1971,7 @@ export function createWorldMap(): GeneratedWorld {
       if (isInTown(tx, ty)) continue;
       if (SAFE_CITIES.some((c) => Math.hypot(tx - c.centerTx, ty - c.centerTy) < 34)) continue;
       const tile = getTile(tx, ty);
-      if (isTileSolid(tile) || tile === TILE_CRATE || tile === TILE_CHEST) continue;
+      if (isTileSolid(tile) || tile === TILE_CHEST) continue;
       const type = types[added % types.length];
       const level = Math.round(minLv + rng() * (maxLv - minLv));
       spawns.push({ type, tx, ty, level });
@@ -1707,7 +1996,7 @@ export function createWorldMap(): GeneratedWorld {
   ];
   for (const [sType, stx, sty, slv] of starterGateSpawns) {
     const st = getTile(stx, sty);
-    if (!isInTown(stx, sty) && !isTileSolid(st) && st !== TILE_CRATE && st !== TILE_CHEST) {
+    if (!isInTown(stx, sty) && !isTileSolid(st) && st !== TILE_CHEST) {
       spawns.push({ type: sType, tx: stx, ty: sty, level: slv });
     }
   }
@@ -1847,6 +2136,7 @@ export interface DungeonLayoutData {
   nextPortalTy: number;
   mobSpots: { tx: number; ty: number }[];
   bossSpot: { tx: number; ty: number };
+  bossChestSpot?: { tx: number; ty: number };
   crateKeys: string[];
   chestKeys: string[];
 }
@@ -2135,9 +2425,16 @@ export function generateDungeonLayout(
   carveRect(entranceTx - 2, entranceTy - 2, entranceTx + 2, entranceTy + 2, TILE_PATH);
   carveRect(nextPortalTx - 2, nextPortalTy - 2, nextPortalTx + 2, nextPortalTy + 2, TILE_PATH);
 
+  const bossChestSpot = isFinalFloor
+    ? { tx: nextPortalTx, ty: Math.max(4, nextPortalTy - 2) }
+    : undefined;
+  if (bossChestSpot) {
+    setTile(bossChestSpot.tx, bossChestSpot.ty, TILE_CHEST);
+  }
+
   const isWalkable = (x: number, y: number) => {
     const t = getTile(x, y);
-    return !isTileSolid(t) && t !== TILE_CRATE && t !== TILE_CHEST;
+    return !isTileSolid(t) && t !== TILE_CHEST;
   };
 
   const mobSpots: { tx: number; ty: number }[] = [];
@@ -2147,6 +2444,7 @@ export function generateDungeonLayout(
     if (!isWalkable(tx, ty)) continue;
     if (Math.hypot(tx - entranceTx, ty - entranceTy) < 9) continue;
     if (Math.hypot(tx - nextPortalTx, ty - nextPortalTy) < 3) continue;
+    if (bossChestSpot && Math.hypot(tx - bossChestSpot.tx, ty - bossChestSpot.ty) < 2) continue;
     if (mobSpots.some((m) => Math.hypot(m.tx - tx, m.ty - ty) < 3.5)) continue;
     mobSpots.push({ tx, ty });
   }
@@ -2156,29 +2454,32 @@ export function generateDungeonLayout(
 
   const bossSpot = { tx: nextPortalTx, ty: nextPortalTy };
 
+  // Destructible crates removed completely; spawn ONLY 1 to 3 hidden secondary chests across the entire dungeon
   const crateKeys: string[] = [];
-  for (let attempt = 0; attempt < 220 && crateKeys.length < 14; attempt++) {
-    const tx = 4 + Math.floor(rng() * (W - 8));
-    const ty = 4 + Math.floor(rng() * (H - 8));
-    const t = getTile(tx, ty);
-    if (t !== floorTile && t !== TILE_PATH) continue;
-    if (Math.hypot(tx - entranceTx, ty - entranceTy) < 4.5) continue;
-    if (Math.hypot(tx - nextPortalTx, ty - nextPortalTy) < 4.5) continue;
-    if (mobSpots.some((m) => m.tx === tx && m.ty === ty)) continue;
-    setTile(tx, ty, TILE_CRATE);
-    crateKeys.push(`${tx},${ty}`);
-  }
-
   const chestKeys: string[] = [];
-  for (let attempt = 0; attempt < 160 && chestKeys.length < 3; attempt++) {
-    const tx = 5 + Math.floor(rng() * (W - 10));
-    const ty = 5 + Math.floor(rng() * (H - 10));
-    const t = getTile(tx, ty);
-    if (t !== floorTile && t !== TILE_PATH) continue;
-    if (Math.hypot(tx - entranceTx, ty - entranceTy) < 7) continue;
-    if (Math.hypot(tx - nextPortalTx, ty - nextPortalTy) < 3.5) continue;
-    setTile(tx, ty, TILE_CHEST);
-    chestKeys.push(`${tx},${ty}`);
+  if (!isFinalFloor && maxFloors > 1) {
+    const dngChestRng = createRng(((seed * 2654435761) ^ (zoneId.charCodeAt(0) * 918273)) >>> 0 || 4242);
+    const nonFinalFloors = Array.from({ length: maxFloors - 1 }, (_, i) => i + 1);
+    for (let i = nonFinalFloors.length - 1; i > 0; i--) {
+      const j = Math.floor(dngChestRng() * (i + 1));
+      [nonFinalFloors[i], nonFinalFloors[j]] = [nonFinalFloors[j], nonFinalFloors[i]];
+    }
+    const totalSecondaryChests = Math.min(nonFinalFloors.length, 1 + Math.floor(dngChestRng() * 3));
+    const chosenFloors = new Set(nonFinalFloors.slice(0, totalSecondaryChests));
+    if (chosenFloors.has(floor)) {
+      // Place 1 well-hidden secondary chest away from main entrance and exit portal
+      for (let attempt = 0; attempt < 260 && chestKeys.length < 1; attempt++) {
+        const tx = 5 + Math.floor(rng() * (W - 10));
+        const ty = 5 + Math.floor(rng() * (H - 10));
+        const t = getTile(tx, ty);
+        if (t !== floorTile && (attempt < 140 || t !== TILE_PATH)) continue;
+        if (Math.hypot(tx - entranceTx, ty - entranceTy) < 11) continue;
+        if (Math.hypot(tx - nextPortalTx, ty - nextPortalTy) < 7) continue;
+        if (mobSpots.some((m) => m.tx === tx && m.ty === ty)) continue;
+        setTile(tx, ty, TILE_CHEST);
+        chestKeys.push(`${tx},${ty}`);
+      }
+    }
   }
 
   const layout: DungeonLayoutData = {
@@ -2196,6 +2497,7 @@ export function generateDungeonLayout(
     nextPortalTy,
     mobSpots,
     bossSpot,
+    bossChestSpot,
     crateKeys,
     chestKeys,
   };

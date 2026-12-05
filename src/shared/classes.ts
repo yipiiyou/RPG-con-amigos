@@ -874,9 +874,8 @@ export function getItemGoldPrice(item: Item): { gold: number; etherCoins: number
   return { gold, etherCoins };
 }
 
-export function getItemSellGold(item: Item): number {
-  const { gold, etherCoins } = getItemGoldPrice(item);
-  return Math.max(5, Math.round(gold * 0.3 + etherCoins * 15));
+export function getItemSellGold(_item: Item): number {
+  return 0;
 }
 
 export function isHeavyShieldItem(

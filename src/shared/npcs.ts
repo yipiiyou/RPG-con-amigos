@@ -1,6 +1,6 @@
 import { getSkillsForClass } from './skills.ts';
 import type { HeroClassId, NpcDefinition, PlayerEntity, QuestDefinition, SkillDefinition } from './types.ts';
-import { SAFE_CITIES } from './worldMap.ts';
+import { SAFE_CITIES, WORLD_BUILDINGS } from './worldMap.ts';
 
 export const EXCHANGE_GOLD_PER_ETHER = 100; // 100 Oro -> 1 Áureo de Éter
 export const EXCHANGE_SELL_ETHER_TO_GOLD = 85; // 1 Áureo -> 85 Oro
@@ -14,8 +14,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Posadera Lyra',
     title: 'Posada del Alba',
     role: 'innkeeper',
-    tx: 82, // cx-13
-    ty: 951, // cy-14
+    tx: 80, // cx-15
+    ty: 950, // cy-15
     spriteKey: 'npc_innkeeper',
     cityId: 'city_alba',
     buildingId: 'city_alba_inn',
@@ -32,8 +32,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Corredor Vael',
     title: 'Casa de Cambio y Comercio',
     role: 'exchange_broker',
-    tx: 107, // cx+12
-    ty: 951, // cy-14
+    tx: 104, // cx+9
+    ty: 950, // cy-15
     spriteKey: 'npc_broker',
     cityId: 'city_alba',
     buildingId: 'city_alba_market',
@@ -47,15 +47,15 @@ export const WORLD_NPCS: NpcDefinition[] = [
   {
     id: 'npc_armorer_alba',
     name: 'Herrero Torin',
-    title: 'Armero y Encantador · Alba',
+    title: 'Herrería de Alba · Forja y Encantamiento',
     role: 'armorer',
-    tx: 82, // cx-13
-    ty: 979, // cy+14
+    tx: 80, // cx-15
+    ty: 978, // cy+13
     spriteKey: 'npc_armorer',
     cityId: 'city_alba',
     buildingId: 'city_alba_guild',
     greeting:
-      '¡El yunque siempre arde en mi taller! Forjo armas, corazas y reliquias para todas las clases o encanto tu equipo actual.',
+      '¡El yunque siempre arde en mi herrería! Forjo armas, corazas y reliquias para todas las clases o encanto tu equipo actual.',
     questIds: [],
     shopClassFilter: 'all',
     shopTierFilter: [1, 2],
@@ -66,8 +66,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Comandante Gareth',
     title: 'Maestro del Cuartel',
     role: 'knight_master',
-    tx: 80, // cx-15
-    ty: 978, // cy+13
+    tx: 78, // cx-17
+    ty: 977, // cy+12
     spriteKey: 'npc_knight',
     cityId: 'city_alba',
     buildingId: 'city_alba_guild',
@@ -82,8 +82,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Baluarte Orson',
     title: 'Maestro de Caballeros Pesados',
     role: 'vanguard_master',
-    tx: 84, // cx-11
-    ty: 978, // cy+13
+    tx: 82, // cx-13
+    ty: 977, // cy+12
     spriteKey: 'npc_vanguard',
     cityId: 'city_alba',
     buildingId: 'city_alba_guild',
@@ -98,7 +98,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Archimaga Selene',
     title: 'Academia Arcana',
     role: 'mage_master',
-    tx: 105, // cx+10
+    tx: 104, // cx+9
     ty: 978, // cy+13
     spriteKey: 'npc_mage',
     cityId: 'city_alba',
@@ -114,7 +114,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Sacerdotisa Elara',
     title: 'Templo del Alba',
     role: 'healer_master',
-    tx: 109, // cx+14
+    tx: 108, // cx+13
     ty: 978, // cy+13
     spriteKey: 'npc_healer',
     cityId: 'city_alba',
@@ -134,8 +134,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Posadero Bram',
     title: 'Posada del Roble',
     role: 'innkeeper',
-    tx: 397, // cx-13
-    ty: 866, // cy-14
+    tx: 395, // cx-15
+    ty: 865, // cy-15
     spriteKey: 'npc_innkeeper',
     cityId: 'city_bruma',
     buildingId: 'city_bruma_inn',
@@ -152,8 +152,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Mercader Sylvan',
     title: 'Mercado de Bruma Verde',
     role: 'exchange_broker',
-    tx: 422, // cx+12
-    ty: 866, // cy-14
+    tx: 419, // cx+9
+    ty: 865, // cy-15
     spriteKey: 'npc_broker',
     cityId: 'city_bruma',
     buildingId: 'city_bruma_market',
@@ -167,9 +167,9 @@ export const WORLD_NPCS: NpcDefinition[] = [
   {
     id: 'npc_armorer_bruma',
     name: 'Maestra Forjadora Bryn',
-    title: 'Armero y Encantador · Bruma',
+    title: 'Herrería de Bruma · Armero y Encantador',
     role: 'armorer',
-    tx: 397, // cx-13
+    tx: 395, // cx-15
     ty: 893, // cy+13
     spriteKey: 'npc_armorer',
     cityId: 'city_bruma',
@@ -186,7 +186,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Explorador Kael',
     title: 'Santuario del Bosque',
     role: 'guild_scout',
-    tx: 422, // cx+12
+    tx: 421, // cx+11
     ty: 893, // cy+13
     spriteKey: 'npc_scout',
     cityId: 'city_bruma',
@@ -206,8 +206,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Posadera Ignis',
     title: 'Posada del Yunque',
     role: 'innkeeper',
-    tx: 282, // cx-13
-    ty: 211, // cy-14
+    tx: 280, // cx-15
+    ty: 210, // cy-15
     spriteKey: 'npc_innkeeper',
     cityId: 'city_ceniza',
     buildingId: 'city_ceniza_inn',
@@ -224,8 +224,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Mercader Thorek',
     title: 'Lonja de Basalto',
     role: 'exchange_broker',
-    tx: 307, // cx+12
-    ty: 211, // cy-14
+    tx: 304, // cx+9
+    ty: 210, // cy-15
     spriteKey: 'npc_broker',
     cityId: 'city_ceniza',
     buildingId: 'city_ceniza_market',
@@ -239,9 +239,9 @@ export const WORLD_NPCS: NpcDefinition[] = [
   {
     id: 'npc_armorer_ceniza',
     name: 'Forjador Vulkan',
-    title: 'Armero y Encantador · Ceniza',
+    title: 'Herrería de Ceniza · Armero y Encantador',
     role: 'armorer',
-    tx: 282, // cx-13
+    tx: 280, // cx-15
     ty: 238, // cy+13
     spriteKey: 'npc_armorer',
     cityId: 'city_ceniza',
@@ -258,7 +258,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Erudito Ashar',
     title: 'Santuario de Ceniza',
     role: 'chronicle_sage',
-    tx: 307, // cx+12
+    tx: 306, // cx+11
     ty: 238, // cy+13
     spriteKey: 'npc_sage',
     cityId: 'city_ceniza',
@@ -271,53 +271,53 @@ export const WORLD_NPCS: NpcDefinition[] = [
   },
 
   // =========================================================================
-  // Guild Registrars (1 inside each Safe City's Gremio de Aventureros)
+  // Guild Masters (1 independent Maestro del Gremio at EVERY City's Guild Hall entrance)
   // =========================================================================
   {
     id: 'npc_guild_alba',
-    name: 'Maestra del Gremio Freya',
-    title: 'Gremio de Aventureros · Alba',
+    name: 'Maestro del Gremio Alaric',
+    title: 'Maestro del Gremio · Alba',
     role: 'guild_registrar',
     tx: 118, // cx+23
-    ty: 951, // cy-14
-    spriteKey: 'npc_scout',
+    ty: 956, // cy-9 (front Guild portico facing main road)
+    spriteKey: 'npc_knight',
     cityId: 'city_alba',
     buildingId: 'city_alba_guild_hall',
-    clothColor: 0x047857,
+    clothColor: 0x065f46,
     greeting:
-      '¡Bienvenidos al Gremio de Aventureros de Aldea del Alba! Regístrate primero en el Gremio para abrir el tablón de misiones de principiante y destilar pociones con hierbas silvestres.',
+      '¡Bienvenidos al Gremio de Aventureros de Aldea del Alba! Regístrate aquí en la recepción para abrir el tablón de misiones y destilar pociones.',
     questIds: ['q_alba_herbs', 'q_alba_wolves', 'q_alba_ravens'],
     shopClassFilter: 'all',
     shopTierFilter: [1],
   },
   {
     id: 'npc_guild_bruma',
-    name: 'Oficial del Gremio Dorian',
-    title: 'Gremio de Aventureros · Bruma',
+    name: 'Maestro del Gremio Dorian',
+    title: 'Maestro del Gremio · Bruma',
     role: 'guild_registrar',
     tx: 433, // cx+23
-    ty: 866, // cy-14
+    ty: 871, // cy-9
     spriteKey: 'npc_scout',
     cityId: 'city_bruma',
     buildingId: 'city_bruma_guild_hall',
-    clothColor: 0x065f46,
+    clothColor: 0x047857,
     greeting:
-      'Regístrate en la sede de Bruma Verde para recibir encargos del Bosque Susurrante y forjar trofeos de bestia.',
+      'Regístrate en la sede del Gremio de Bruma Verde para recibir encargos del Bosque Susurrante y forjar trofeos de bestia.',
     questIds: ['q_bruma_herbs', 'q_bruma_wolves'],
     shopClassFilter: 'all',
     shopTierFilter: [1, 2],
   },
   {
     id: 'npc_guild_ceniza',
-    name: 'Comandante del Gremio Kaelith',
-    title: 'Gremio de Aventureros · Ceniza',
+    name: 'Maestra del Gremio Kaelith',
+    title: 'Maestro del Gremio · Ceniza',
     role: 'guild_registrar',
     tx: 318, // cx+23
-    ty: 211, // cy-14
+    ty: 216, // cy-9
     spriteKey: 'npc_knight',
     cityId: 'city_ceniza',
     buildingId: 'city_ceniza_guild_hall',
-    clothColor: 0xb45309,
+    clothColor: 0x991b1b,
     greeting:
       'Sin sello del Gremio de Ceniza nadie acepta tus encargos en los Páramos. Inscríbete y demuestra tu temple frente a los Gólems.',
     questIds: ['q_ceniza_golems'],
@@ -326,15 +326,15 @@ export const WORLD_NPCS: NpcDefinition[] = [
   },
   {
     id: 'npc_guild_crepusculo',
-    name: 'Regente del Gremio Vane',
-    title: 'Gremio de Aventureros · Crepúsculo',
+    name: 'Maestro del Gremio Vane',
+    title: 'Maestro del Gremio · Crepúsculo',
     role: 'guild_registrar',
     tx: 878, // cx+23
-    ty: 781, // cy-14
+    ty: 786, // cy-9
     spriteKey: 'npc_sage',
     cityId: 'city_crepusculo',
     buildingId: 'city_crepusculo_guild_hall',
-    clothColor: 0x4338ca,
+    clothColor: 0x1d4ed8,
     greeting:
       'Regístrate en el Gremio del Crepúsculo para acceder tanto a los encargos de la plaza como a las crónicas de Malakor.',
     questIds: ['q_twilight_elders'],
@@ -343,32 +343,32 @@ export const WORLD_NPCS: NpcDefinition[] = [
   },
   {
     id: 'npc_guild_escarcha',
-    name: 'Capitana del Gremio Astrid',
-    title: 'Gremio de Aventureros · Escarcha',
+    name: 'Maestra del Gremio Sigrid',
+    title: 'Maestro del Gremio · Escarcha',
     role: 'guild_registrar',
     tx: 938, // cx+23
-    ty: 271, // cy-14
+    ty: 276, // cy-9
     spriteKey: 'npc_vanguard',
     cityId: 'city_escarcha',
     buildingId: 'city_escarcha_guild_hall',
-    clothColor: 0x0369a1,
+    clothColor: 0x991b1b,
     greeting:
-      'Solo los aventureros registrados en Puerto Escarcha reciben contratos de caza en la Tundra Maldita.',
+      'Solo los aventureros registrados en el Gremio de Puerto Escarcha reciben contratos de caza en la Tundra Maldita.',
     questIds: ['q_escarcha_beasts'],
     shopClassFilter: 'all',
     shopTierFilter: [3],
   },
   {
     id: 'npc_guild_carmesi',
-    name: 'Inquisidor del Gremio Rael',
-    title: 'Gremio de Aventureros · Carmesí',
+    name: 'Maestro del Gremio Rael',
+    title: 'Maestro del Gremio · Carmesí',
     role: 'guild_registrar',
     tx: 1388, // cx+23
-    ty: 711, // cy-14
+    ty: 716, // cy-9
     spriteKey: 'npc_knight',
     cityId: 'city_carmesi',
     buildingId: 'city_carmesi_guild_hall',
-    clothColor: 0x991b1b,
+    clothColor: 0x1e40af,
     greeting:
       'Inscribe tu nombre en el Gremio Carmesí para desbloquear cacerías de alto nivel en las tierras volcánicas.',
     questIds: ['q_carmesi_legion', 'q_carmesi_dragons'],
@@ -377,17 +377,17 @@ export const WORLD_NPCS: NpcDefinition[] = [
   },
   {
     id: 'npc_guild_vanguardia',
-    name: 'Mariscal del Gremio Leon',
-    title: 'Gremio de Aventureros · Umbral',
+    name: 'Maestro del Gremio Leon',
+    title: 'Maestro del Gremio · Umbral',
     role: 'guild_registrar',
     tx: 1498, // cx+23
-    ty: 251, // cy-14
+    ty: 256, // cy-9
     spriteKey: 'npc_vanguard',
     cityId: 'city_vanguardia',
     buildingId: 'city_vanguardia_guild_hall',
-    clothColor: 0xd97706,
+    clothColor: 0x1d4ed8,
     greeting:
-      'El Campamento del Umbral exige registro oficial del Gremio antes de lanzar la ofensiva contra la Guardia del Rey Demonio.',
+      'El Campamento del Umbral exige registro oficial en el Gremio antes de lanzar la ofensiva contra la Guardia del Rey Demonio.',
     questIds: ['q_vanguardia_elite'],
     shopClassFilter: 'all',
     shopTierFilter: [4],
@@ -401,8 +401,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Posadera Mira',
     title: 'Posada de los Ecos',
     role: 'innkeeper',
-    tx: 842, // cx-13
-    ty: 781, // cy-14
+    tx: 840, // cx-15
+    ty: 780, // cy-15
     spriteKey: 'npc_innkeeper',
     cityId: 'city_crepusculo',
     buildingId: 'city_crepusculo_inn',
@@ -419,8 +419,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Mercader Orin',
     title: 'Bazar del Crepúsculo',
     role: 'exchange_broker',
-    tx: 867, // cx+12
-    ty: 781, // cy-14
+    tx: 864, // cx+9
+    ty: 780, // cy-15
     spriteKey: 'npc_broker',
     cityId: 'city_crepusculo',
     buildingId: 'city_crepusculo_market',
@@ -434,9 +434,9 @@ export const WORLD_NPCS: NpcDefinition[] = [
   {
     id: 'npc_armorer_crepusculo',
     name: 'Encantadora Nyx',
-    title: 'Armero y Encantador · Crepúsculo',
+    title: 'Herrería de Crepúsculo · Armero y Encantador',
     role: 'armorer',
-    tx: 842, // cx-13
+    tx: 840, // cx-15
     ty: 808, // cy+13
     spriteKey: 'npc_armorer',
     cityId: 'city_crepusculo',
@@ -453,7 +453,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Cronista Malakor',
     title: 'Santuario del Crepúsculo',
     role: 'chronicle_sage',
-    tx: 867, // cx+12
+    tx: 866, // cx+11
     ty: 808, // cy+13
     spriteKey: 'npc_sage',
     cityId: 'city_crepusculo',
@@ -474,8 +474,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Posadera Freya',
     title: 'Posada Boreal',
     role: 'innkeeper',
-    tx: 902, // cx-13
-    ty: 271, // cy-14
+    tx: 900, // cx-15
+    ty: 270, // cy-15
     spriteKey: 'npc_innkeeper',
     cityId: 'city_escarcha',
     buildingId: 'city_escarcha_inn',
@@ -492,8 +492,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Mercader Kaelen',
     title: 'Lonja Glacial',
     role: 'exchange_broker',
-    tx: 927, // cx+12
-    ty: 271, // cy-14
+    tx: 924, // cx+9
+    ty: 270, // cy-15
     spriteKey: 'npc_broker',
     cityId: 'city_escarcha',
     buildingId: 'city_escarcha_market',
@@ -507,9 +507,9 @@ export const WORLD_NPCS: NpcDefinition[] = [
   {
     id: 'npc_armorer_escarcha',
     name: 'Herrero Ragnar',
-    title: 'Armero y Encantador · Escarcha',
+    title: 'Herrería de Escarcha · Armero y Encantador',
     role: 'armorer',
-    tx: 902, // cx-13
+    tx: 900, // cx-15
     ty: 298, // cy+13
     spriteKey: 'npc_armorer',
     cityId: 'city_escarcha',
@@ -526,7 +526,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Custodia Ylva',
     title: 'Santuario Glacial',
     role: 'healer_master',
-    tx: 927, // cx+12
+    tx: 926, // cx+11
     ty: 298, // cy+13
     spriteKey: 'npc_healer',
     cityId: 'city_escarcha',
@@ -546,8 +546,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Posadera Valeria',
     title: 'Posada de Obsidiana',
     role: 'innkeeper',
-    tx: 1352, // cx-13
-    ty: 711, // cy-14
+    tx: 1350, // cx-15
+    ty: 710, // cy-15
     spriteKey: 'npc_innkeeper',
     cityId: 'city_carmesi',
     buildingId: 'city_carmesi_inn',
@@ -564,8 +564,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Mercader Draven',
     title: 'Mercado Carmesí',
     role: 'exchange_broker',
-    tx: 1377, // cx+12
-    ty: 711, // cy-14
+    tx: 1374, // cx+9
+    ty: 710, // cy-15
     spriteKey: 'npc_broker',
     cityId: 'city_carmesi',
     buildingId: 'city_carmesi_market',
@@ -579,9 +579,9 @@ export const WORLD_NPCS: NpcDefinition[] = [
   {
     id: 'npc_armorer_carmesi',
     name: 'Artesano Mordek',
-    title: 'Armero y Encantador · Carmesí',
+    title: 'Herrería Carmesí · Armero y Encantador',
     role: 'armorer',
-    tx: 1352, // cx-13
+    tx: 1350, // cx-15
     ty: 738, // cy+13
     spriteKey: 'npc_armorer',
     cityId: 'city_carmesi',
@@ -598,9 +598,9 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Archivero Vesper',
     title: 'Santuario de Obsidiana',
     role: 'mage_master',
-    tx: 1377, // cx+12
+    tx: 1376, // cx+11
     ty: 738, // cy+13
-    spriteKey: 'npc_mage',
+    spriteKey: 'npc_sage',
     cityId: 'city_carmesi',
     buildingId: 'city_carmesi_sanctum',
     greeting:
@@ -618,8 +618,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Posadero Alistair',
     title: 'Posada de la Vigilia',
     role: 'innkeeper',
-    tx: 1462, // cx-13
-    ty: 251, // cy-14
+    tx: 1460, // cx-15
+    ty: 250, // cy-15
     spriteKey: 'npc_innkeeper',
     cityId: 'city_vanguardia',
     buildingId: 'city_vanguardia_inn',
@@ -636,8 +636,8 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Mercader Zarek',
     title: 'Intendencia Final',
     role: 'exchange_broker',
-    tx: 1487, // cx+12
-    ty: 251, // cy-14
+    tx: 1484, // cx+9
+    ty: 250, // cy-15
     spriteKey: 'npc_broker',
     cityId: 'city_vanguardia',
     buildingId: 'city_vanguardia_market',
@@ -651,9 +651,9 @@ export const WORLD_NPCS: NpcDefinition[] = [
   {
     id: 'npc_armorer_vanguardia',
     name: 'Gran Forjador Solis',
-    title: 'Armero y Encantador · Umbral',
+    title: 'Herrería del Umbral · Armero y Encantador',
     role: 'armorer',
-    tx: 1462, // cx-13
+    tx: 1460, // cx-15
     ty: 278, // cy+13
     spriteKey: 'npc_armorer',
     cityId: 'city_vanguardia',
@@ -670,7 +670,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     name: 'Oráculo Seraphina',
     title: 'Santuario del Umbral',
     role: 'chronicle_sage',
-    tx: 1487, // cx+12
+    tx: 1486, // cx+11
     ty: 278, // cy+13
     spriteKey: 'npc_sage',
     cityId: 'city_vanguardia',
@@ -700,7 +700,7 @@ export const WORLD_NPCS: NpcDefinition[] = [
     greeting: 'Las murallas de Alba protegen a todo recién llegado.',
     ambientLines: [
       'Mantén el micrófono listo: en cuanto cruces la puerta norte los goblins saldrán de los matorrales.',
-      'Si buscas al Herrero Torin o al Comandante Gareth, entra en la Armería y Gremio al suroeste de la plaza.',
+      'Si buscas al Herrero Torin entra en la Herrería de Alba al suroeste; para registrarte y tomar encargos ve al Gremio de Aventureros al noreste.',
       'Recuerda visitar cada Posada o Portal nuevo para registrar tu punto de reaparición.',
     ],
     questIds: [],
@@ -1253,6 +1253,63 @@ for (const npc of WORLD_NPCS) {
   }
 }
 
+export interface CityLayoutAuditEntry {
+  cityId: string;
+  cityName: string;
+  hasBlacksmithBuilding: boolean;
+  hasGuildHallBuilding: boolean;
+  buildingsSeparated: boolean;
+  hasBlacksmithNpc: boolean;
+  hasGuildMasterNpc: boolean;
+  npcsSeparated: boolean;
+}
+
+/**
+ * Global Safe-City Audit: ensures EVERY city has its own separate Blacksmith + Armorer NPC
+ * AND its own separate Adventurers Guild Hall + Maestro del Gremio NPC with zero overlap.
+ */
+export function auditSafeCitiesGuildAndBlacksmith(): CityLayoutAuditEntry[] {
+  return SAFE_CITIES.map((city) => {
+    const cityBuildings = WORLD_BUILDINGS.filter((b) => b.id.startsWith(`${city.id}_`));
+    const forgeB = cityBuildings.find((b) => b.kind === 'guild');
+    const guildB = cityBuildings.find((b) => b.kind === 'guild_hall');
+    let buildingsSeparated = false;
+    if (forgeB && guildB) {
+      buildingsSeparated = cityBuildings.every((a, i) =>
+        cityBuildings.slice(i + 1).every(
+          (b) =>
+            a.tx + a.w <= b.tx ||
+            b.tx + b.w <= a.tx ||
+            a.ty + a.h <= b.ty ||
+            b.ty + b.h <= a.ty
+        )
+      );
+    }
+    const armorer = WORLD_NPCS.find(
+      (n) => n.cityId === city.id && n.role === 'armorer' && n.buildingId === `${city.id}_guild`
+    );
+    const guildMaster = WORLD_NPCS.find(
+      (n) =>
+        n.cityId === city.id &&
+        n.role === 'guild_registrar' &&
+        n.buildingId === `${city.id}_guild_hall`
+    );
+    const npcsSeparated = Boolean(
+      armorer && guildMaster && Math.hypot(armorer.tx - guildMaster.tx, armorer.ty - guildMaster.ty) >= 8
+    );
+    return {
+      cityId: city.id,
+      cityName: city.name,
+      hasBlacksmithBuilding: Boolean(forgeB),
+      hasGuildHallBuilding: Boolean(guildB),
+      buildingsSeparated,
+      hasBlacksmithNpc: Boolean(armorer),
+      hasGuildMasterNpc: Boolean(guildMaster),
+      npcsSeparated,
+    };
+  });
+}
+
 export const WORLD_QUESTS: QuestDefinition[] = [
   {
     id: 'q_alba_herbs',
@@ -1266,7 +1323,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1,
     targetCount: 5,
     rewardXp: 110,
-    rewardGold: 95,
+    rewardGold: 150,
     rewardEther: 2,
     rewardSkillByClass: {
       knight: 'knight_flash_step',
@@ -1286,7 +1343,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1,
     targetCount: 6,
     rewardXp: 150,
-    rewardGold: 130,
+    rewardGold: 210,
     rewardEther: 2,
     rewardSkillByClass: {
       knight: 'knight_seismic_slam',
@@ -1306,7 +1363,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1,
     targetCount: 5,
     rewardXp: 195,
-    rewardGold: 165,
+    rewardGold: 260,
     rewardEther: 3,
     rewardSkillByClass: {
       knight: 'knight_cyclone_stance',
@@ -1327,7 +1384,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1,
     targetCount: 5,
     rewardXp: 3800,
-    rewardGold: 520,
+    rewardGold: 820,
     rewardEther: 4,
     rewardSkillByClass: {
       knight: 'knight_sk_0015',
@@ -1348,7 +1405,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1,
     targetCount: 6,
     rewardXp: 4600,
-    rewardGold: 680,
+    rewardGold: 1050,
     rewardEther: 6,
     rewardSkillByClass: {
       knight: 'knight_crimson_whirl',
@@ -1369,7 +1426,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 75,
     targetCount: 5,
     rewardXp: 28000,
-    rewardGold: 2200,
+    rewardGold: 3400,
     rewardEther: 12,
     rewardSkillByClass: {
       knight: 'knight_sk_0180',
@@ -1389,7 +1446,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 200,
     targetCount: 12,
     rewardXp: 115000,
-    rewardGold: 5600,
+    rewardGold: 8500,
     rewardEther: 22,
     rewardSkillByClass: {
       knight: 'knight_sk_0580',
@@ -1409,7 +1466,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 500,
     targetCount: 14,
     rewardXp: 420000,
-    rewardGold: 14500,
+    rewardGold: 22000,
     rewardEther: 38,
     rewardSkillByClass: {
       knight: 'knight_sk_0840',
@@ -1429,7 +1486,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1000,
     targetCount: 16,
     rewardXp: 1180000,
-    rewardGold: 32000,
+    rewardGold: 48000,
     rewardEther: 60,
     rewardSkillByClass: {
       knight: 'knight_sk_1020',
@@ -1449,7 +1506,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1000,
     targetCount: 3,
     rewardXp: 1350000,
-    rewardGold: 38000,
+    rewardGold: 56000,
     rewardEther: 75,
     rewardSkillByClass: {
       knight: 'knight_sk_1080',
@@ -1469,7 +1526,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1500,
     targetCount: 15,
     rewardXp: 2400000,
-    rewardGold: 75000,
+    rewardGold: 110000,
     rewardEther: 120,
     rewardSkillByClass: {
       knight: 'knight_sk_1180',
@@ -1488,7 +1545,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1,
     targetCount: 5,
     rewardXp: 160,
-    rewardGold: 120,
+    rewardGold: 185,
     rewardEther: 2,
     rewardSkillByClass: {
       knight: 'knight_flash_step',
@@ -1507,7 +1564,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 3,
     targetCount: 6,
     rewardXp: 240,
-    rewardGold: 160,
+    rewardGold: 250,
     rewardEther: 3,
     rewardSkillByClass: {
       knight: 'knight_seismic_slam',
@@ -1526,7 +1583,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 4,
     targetCount: 6,
     rewardXp: 340,
-    rewardGold: 210,
+    rewardGold: 320,
     rewardEther: 3,
     rewardSkillByClass: {
       knight: 'knight_seismic_slam',
@@ -1545,7 +1602,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 8,
     targetCount: 8,
     rewardXp: 680,
-    rewardGold: 320,
+    rewardGold: 480,
     rewardEther: 5,
     rewardSkillByClass: {
       knight: 'knight_sk_0015',
@@ -1564,7 +1621,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 20,
     targetCount: 8,
     rewardXp: 4800,
-    rewardGold: 740,
+    rewardGold: 1120,
     rewardEther: 6,
     rewardSkillByClass: {
       knight: 'knight_crimson_whirl',
@@ -1583,7 +1640,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 40,
     targetCount: 10,
     rewardXp: 11500,
-    rewardGold: 1350,
+    rewardGold: 2050,
     rewardEther: 10,
     rewardSkillByClass: {
       knight: 'knight_excalibur',
@@ -1602,7 +1659,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 85,
     targetCount: 6,
     rewardXp: 36000,
-    rewardGold: 2600,
+    rewardGold: 3900,
     rewardEther: 15,
     rewardSkillByClass: {
       knight: 'knight_sk_0350',
@@ -1621,7 +1678,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 80,
     targetCount: 10,
     rewardXp: 32000,
-    rewardGold: 2300,
+    rewardGold: 3500,
     rewardEther: 14,
     rewardSkillByClass: {
       knight: 'knight_sk_0260',
@@ -1640,7 +1697,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 45,
     targetCount: 6,
     rewardXp: 14500,
-    rewardGold: 1500,
+    rewardGold: 2250,
     rewardEther: 9,
     rewardSkillByClass: {
       knight: 'knight_sk_0180',
@@ -1659,7 +1716,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 200,
     targetCount: 12,
     rewardXp: 118000,
-    rewardGold: 5800,
+    rewardGold: 8800,
     rewardEther: 22,
     rewardSkillByClass: {
       knight: 'knight_sk_0580',
@@ -1678,7 +1735,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 500,
     targetCount: 1,
     rewardXp: 480000,
-    rewardGold: 16500,
+    rewardGold: 25000,
     rewardEther: 42,
     rewardSkillByClass: {
       knight: 'knight_sk_0840',
@@ -1697,7 +1754,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1000,
     targetCount: 15,
     rewardXp: 1240000,
-    rewardGold: 34000,
+    rewardGold: 52000,
     rewardEther: 68,
     rewardSkillByClass: {
       knight: 'knight_sk_1020',
@@ -1716,7 +1773,7 @@ export const WORLD_QUESTS: QuestDefinition[] = [
     targetMinLevel: 1950,
     targetCount: 1,
     rewardXp: 4200000,
-    rewardGold: 250000,
+    rewardGold: 320000,
     rewardEther: 250,
     rewardSkillByClass: {
       knight: 'knight_sk_1180',
